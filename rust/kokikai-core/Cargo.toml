@@ -1,0 +1,17 @@
+[package]
+name = "kokikai-core"
+version = "0.1.0"
+edition = "2021"
+description = "Offline multi-engine TTS core runtime (Kokoro-82M & Kyutai Pocket TTS), voice catalog, downloader, phonemizer, and gapless audio pipeline"
+
+[dependencies]
+futures-util = "0.3"
+libloading = "0.8"
+log = "0.4"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "xnnpack"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "stream"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "fs", "sync", "time"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }

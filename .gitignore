@@ -10,3 +10,15 @@
 *.iml
 .idea/
 .DS_Store
+
+# Secrets, keys & local databases
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.jks
+*.keystore
+*.sqlite
+*.sqlite3
+*.db

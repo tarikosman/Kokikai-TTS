@@ -51,3 +51,13 @@ Für einen vollständigen Clean-Rebuild inklusive Kopie nach `./kokikai-tts.apk`
 1. **Kokikai TTS** öffnen und gewünschte Stimmen (z. B. Deutsch und Englisch) herunterladen.
 2. Auf **Android TTS-Einstellungen** tippen (oder *Systemeinstellungen → Bedienungshilfen / System → Text-zu-Sprache-Ausgabe*).
 3. **Kokikai TTS** als bevorzugte Engine auswählen und im Systemdialog die gewünschte Sprache/Stimme wählen.
+
+## Lizenz
+
+Copyright (C) 2026 Tarig Osman
+
+Dieses Projekt steht unter der **GNU General Public License v3.0 oder neuer (`GPL-3.0-or-later`)** – vollständiger Lizenztext siehe [`LICENSE`](./LICENSE). Eine Übersicht der verwendeten Drittanbieter-Komponenten, Laufzeit-Modelle und Assets findet sich in [`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md).
+
+## Hinweis zu Projektcharakter & Haftung
+
+Dieses Repository ist ein rein privates, unentgeltliches Freizeit- und Open-Source-Projekt ohne kommerzielle Absicht. Die Bereitstellung erfolgt wie besehen („as is“) im Rahmen der jeweiligen Open-Source-Lizenz; es besteht kein Anspruch auf Support, Wartung, Fehlerbehebung oder Eignung für einen bestimmten Zweck.

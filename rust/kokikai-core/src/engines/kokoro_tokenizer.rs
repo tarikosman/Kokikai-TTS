@@ -202,7 +202,7 @@ impl VoiceEmbedding {
     }
 
     pub fn from_raw_bytes(bytes: &[u8], path_label: &str) -> Result<Self> {
-        if bytes.is_empty() || bytes.len() % (4 * STYLE_DIM) != 0 {
+        if bytes.is_empty() || !bytes.len().is_multiple_of(4 * STYLE_DIM) {
             return Err(TtsError::InvalidVoiceFile {
                 path: path_label.to_string(),
                 reason: format!(
@@ -213,8 +213,8 @@ impl VoiceEmbedding {
             });
         }
         let mut vectors = Vec::with_capacity(bytes.len() / 4);
-        for chunk in bytes.chunks_exact(4) {
-            vectors.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for chunk in bytes.as_chunks::<4>().0 {
+            vectors.push(f32::from_le_bytes(*chunk));
         }
         let num_rows = vectors.len() / STYLE_DIM;
         Ok(Self { vectors, num_rows })

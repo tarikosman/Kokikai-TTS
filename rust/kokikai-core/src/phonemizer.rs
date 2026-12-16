@@ -210,10 +210,10 @@ impl Phonemizer for FallbackPhonemizer {
         let mut out = String::with_capacity(text.len());
         for ch in text.to_lowercase().chars() {
             match ch {
-                'ä' => out.push_str("ɛ"),
-                'ö' => out.push_str("ø"),
-                'ü' => out.push_str("y"),
-                'ß' => out.push_str("s"),
+                'ä' => out.push('ɛ'),
+                'ö' => out.push('ø'),
+                'ü' => out.push('y'),
+                'ß' => out.push('s'),
                 'g' => out.push('ɡ'),
                 c => out.push(c),
             }

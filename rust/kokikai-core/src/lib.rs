@@ -7,6 +7,7 @@ pub mod normalizer;
 pub mod number_normalizer;
 pub mod phonemizer;
 pub mod storage;
+pub use tts_normalizer;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -79,6 +80,10 @@ impl TtsRuntime {
 
     pub fn phonemizer_warning(&self) -> Option<&str> {
         self.phonemizer_warning.as_deref()
+    }
+
+    pub fn load_lexicon_json(&self, json: &str) -> Result<usize> {
+        self.pocket_engine.load_lexicon_json(json)
     }
 
     pub fn catalog_status(&self) -> CatalogStatusView {

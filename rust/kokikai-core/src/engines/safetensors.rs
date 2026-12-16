@@ -90,8 +90,8 @@ impl SafeTensorsFile {
         }
         let slice = &self.data[self.data_start + meta.data_offsets[0]..self.data_start + meta.data_offsets[1]];
         let mut out = Vec::with_capacity(slice.len() / 4);
-        for chunk in slice.chunks_exact(4) {
-            out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for chunk in slice.as_chunks::<4>().0 {
+            out.push(f32::from_le_bytes(*chunk));
         }
         Some((meta.shape.clone(), out))
     }
@@ -103,10 +103,8 @@ impl SafeTensorsFile {
         }
         let slice = &self.data[self.data_start + meta.data_offsets[0]..self.data_start + meta.data_offsets[1]];
         let mut out = Vec::with_capacity(slice.len() / 8);
-        for chunk in slice.chunks_exact(8) {
-            out.push(i64::from_le_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ]));
+        for chunk in slice.as_chunks::<8>().0 {
+            out.push(i64::from_le_bytes(*chunk));
         }
         Some((meta.shape.clone(), out))
     }

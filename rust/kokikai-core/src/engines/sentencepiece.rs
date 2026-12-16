@@ -384,7 +384,7 @@ mod tests {
             push_varint(&mut sub, (2 << 3) | 5);
             sub.extend_from_slice(&score.to_le_bytes());
             // field 3: type (varint)
-            push_varint(&mut sub, (3 << 3) | 0);
+            push_varint(&mut sub, 3 << 3);
             push_varint(&mut sub, ptype as u64);
 
             push_varint(&mut model, (1 << 3) | 2);

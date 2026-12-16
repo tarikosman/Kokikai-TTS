@@ -499,11 +499,8 @@ impl StorageManager {
             .iter()
             .any(|v| v.iso3_lang == norm_l && self.is_voice_ready(v.id));
         if has_lang_installed {
-            return if support_level == LANG_COUNTRY_AVAILABLE {
-                LANG_AVAILABLE
-            } else {
-                LANG_AVAILABLE
-            };
+            let _ = support_level;
+            return LANG_AVAILABLE;
         }
 
         LANG_MISSING_DATA

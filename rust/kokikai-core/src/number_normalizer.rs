@@ -2289,8 +2289,16 @@ pub fn verbalize_numbers_and_units(input: &str, lang: NumberLang) -> String {
 
         // 3. Signed/unsigned prefix currency + number (e.g. `-$16,500`, `$16,500`, `MXN 16,500`, `R$ 1.250,50`)
         if can_take_sign {
-            let (sign_opt, cur_start) = if matches!(chars[i], '+' | '-') {
-                (Some(chars[i]), i + 1)
+            let is_minus_char = matches!(
+                chars[i],
+                '-' | '\u{2212}' | '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{FE63}' | '\u{FF0D}'
+            ) || (chars[i] == '\u{2013}'
+                && i + 1 < chars.len()
+                && !chars[i + 1].is_whitespace());
+            let (sign_opt, cur_start) = if chars[i] == '+' {
+                (Some('+'), i + 1)
+            } else if is_minus_char {
+                (Some('-'), i + 1)
             } else {
                 (None, i)
             };
@@ -2319,14 +2327,23 @@ pub fn verbalize_numbers_and_units(input: &str, lang: NumberLang) -> String {
             }
         }
 
-        // 4. Signed prefix before a digit (`+2,6 %`, `-10 °C`, `-5`)
-        if can_take_sign && matches!(chars[i], '+' | '-') {
+        // 4. Signed prefix before a digit (`+2,6 %`, `-10 °C`, `−93 %`, `–5`)
+        let is_minus_prefix = matches!(
+            chars[i],
+            '-' | '\u{2212}' | '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{FE63}' | '\u{FF0D}' | '\u{2013}'
+        );
+        if can_take_sign && (chars[i] == '+' || is_minus_prefix) {
             let after_sign = skip_inline_spaces(&chars, i + 1);
-            // Allow `+2,6` or `+ 2,6`, but only `-2,6` (tightly attached `-` so ` - 5` dash isn't eaten as negative unless tight or after start/punct? Wait: `" -5"` has space before `-` and digit tight after `-`, whereas `" - 5"` has spaces on both sides!)
-            let tight_or_plus = chars[i] == '+' || after_sign == i + 1;
-            if tight_or_plus && after_sign < chars.len() && chars[after_sign].is_ascii_digit() {
+            // Allow `+2,6` / `− 93`, and tight `-2,6` / `–93`
+            let tight_or_plus_or_math_minus =
+                chars[i] == '+' || chars[i] == '\u{2212}' || after_sign == i + 1;
+            if tight_or_plus_or_math_minus
+                && after_sign < chars.len()
+                && chars[after_sign].is_ascii_digit()
+            {
                 if let Some(num) = parse_number_at(&chars, after_sign, lang) {
-                    let sign_word = if chars[i] == '+' {
+                    let norm_sign = if chars[i] == '+' { '+' } else { '-' };
+                    let sign_word = if norm_sign == '+' {
                         lang.signed_plus_word()
                     } else {
                         lang.minus_word()
@@ -2335,7 +2352,7 @@ pub fn verbalize_numbers_and_units(input: &str, lang: NumberLang) -> String {
                     let after_ws = skip_inline_spaces(&chars, num.end_idx);
                     if let Some((spec, after_cur)) = match_currency_at(&chars, after_ws, true) {
                         let spoken =
-                            verbalize_currency_amount(Some(chars[i]), &num, spec, None, lang);
+                            verbalize_currency_amount(Some(norm_sign), &num, spec, None, lang);
                         push_spaced(&mut out, &spoken, &chars, after_cur);
                         i = after_cur;
                         continue;

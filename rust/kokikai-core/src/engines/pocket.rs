@@ -5,7 +5,7 @@ use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Instant;
 
 use super::safetensors::SafeTensorsFile;
@@ -14,8 +14,10 @@ use super::{detect_performance_core_count, OrtEnvHolder, SynthesisStats};
 use crate::audio::{f32_to_pcm16_le, SAMPLE_RATE};
 use crate::catalog::{find_voice, ModelPackId, ModelPrecision, VoiceSpec};
 use crate::error::{Result, TtsError};
-use crate::number_normalizer::{verbalize_numbers_and_units, NumberLang};
 use crate::storage::StorageManager;
+use tts_normalizer::{Language as NormLanguage, Normalizer};
+
+static DEFAULT_POCKET_NORMALIZER: LazyLock<Normalizer> = LazyLock::new(Normalizer::default);
 
 const PCM_STREAM_FRAME_BYTES: usize = 4096;
 const FIRST_DECODE_FRAMES: usize = 2; // 160 ms ultra-low TTFA
@@ -128,8 +130,8 @@ pub fn copy_subtensor<T: Copy>(
     }
     let total_src: usize = src_shape.iter().product();
     let total_dst: usize = dst_shape.iter().product();
-    if src_shape.iter().any(|&d| d == 0)
-        || dst_shape.iter().any(|&d| d == 0)
+    if src_shape.contains(&0)
+        || dst_shape.contains(&0)
         || src.len() != total_src
         || dst.len() != total_dst
     {
@@ -144,6 +146,7 @@ pub fn copy_subtensor<T: Copy>(
     let src_strides = compute_strides(src_shape);
     let dst_strides = compute_strides(dst_shape);
 
+    #[allow(clippy::too_many_arguments)]
     fn recurse<T: Copy>(
         dim: usize,
         src: &[T],
@@ -206,6 +209,7 @@ pub struct PocketTtsEngine {
     env_holder: Arc<OrtEnvHolder>,
     bundle_state: Arc<Mutex<Option<LoadedPocketBundle>>>,
     voice_cache: Arc<Mutex<Option<LoadedPocketVoice>>>,
+    normalizer: Arc<RwLock<Normalizer>>,
     perf_threads: usize,
 }
 
@@ -215,7 +219,26 @@ impl PocketTtsEngine {
             env_holder,
             bundle_state: Arc::new(Mutex::new(None)),
             voice_cache: Arc::new(Mutex::new(None)),
+            normalizer: Arc::new(RwLock::new(Normalizer::default())),
             perf_threads: detect_performance_core_count(),
+        }
+    }
+
+    /// Loads custom pronunciation lexicon entries from a JSON string at runtime.
+    pub fn load_lexicon_json(&self, json: &str) -> Result<usize> {
+        let mut guard = self
+            .normalizer
+            .write()
+            .map_err(|_| TtsError::Lexicon("normalizer lock poisoned".to_string()))?;
+        guard
+            .load_lexicon_json(json)
+            .map_err(|e| TtsError::Lexicon(e.to_string()))
+    }
+
+    /// Replaces the active text normalizer configuration/lexicon.
+    pub fn set_normalizer(&self, normalizer: Normalizer) {
+        if let Ok(mut guard) = self.normalizer.write() {
+            *guard = normalizer;
         }
     }
 
@@ -233,11 +256,11 @@ impl PocketTtsEngine {
         Ok(())
     }
 
-    fn ensure_bundle_loaded_locked<'a>(
+    fn ensure_bundle_loaded_locked(
         &self,
         storage: &StorageManager,
         pack_id: ModelPackId,
-        bguard: &'a mut Option<LoadedPocketBundle>,
+        bguard: &mut Option<LoadedPocketBundle>,
     ) -> Result<PocketBundleMeta> {
         let (_, bundle_dir) = storage
             .resolve_installed_model(pack_id, ModelPrecision::Q8)
@@ -382,7 +405,12 @@ impl PocketTtsEngine {
             .as_mut()
             .ok_or_else(|| TtsError::ModelMissing(spec.id.to_string()))?;
 
-        let (prepared, _) = prepare_text_prompt_for_lang(text, &bundle.meta, spec.iso3_lang);
+        let normalized_text = {
+            let norm_guard = self.normalizer.read().ok();
+            let norm_ref = norm_guard.as_deref().unwrap_or(&DEFAULT_POCKET_NORMALIZER);
+            normalize_for_pocket_meta(text, &bundle.meta, spec.iso3_lang, norm_ref)
+        };
+        let (prepared, _) = finalize_pocket_chunk_prompt(&normalized_text, &bundle.meta);
         if prepared.is_empty() {
             return Ok(SynthesisStats {
                 voice_id: spec.id.to_string(),
@@ -408,8 +436,7 @@ impl PocketTtsEngine {
                 return Err(TtsError::SynthesisCancelled);
             }
 
-            let (prompt, eos_guess) =
-                prepare_text_prompt_for_lang(&chunk_text, &bundle.meta, spec.iso3_lang);
+            let (prompt, eos_guess) = finalize_pocket_chunk_prompt(&chunk_text, &bundle.meta);
             let default_tail = if eos_guess >= 3 {
                 eos_guess + 3
             } else {
@@ -469,7 +496,7 @@ impl PocketTtsEngine {
                 .meta
                 .flow_lm_state_manifest
                 .iter()
-                .zip(flow_state.into_iter())
+                .zip(flow_state)
             {
                 prefill_inputs.push((entry.input_name.clone(), val.into()));
             }
@@ -520,7 +547,7 @@ impl PocketTtsEngine {
                     .meta
                     .flow_lm_state_manifest
                     .iter()
-                    .zip(flow_state.into_iter())
+                    .zip(flow_state)
                 {
                     step_inputs.push((entry.input_name.clone(), val.into()));
                 }
@@ -688,7 +715,7 @@ fn decode_mimi_chunk(
     let mut inputs: Vec<(String, SessionInputValue<'_>)> =
         Vec::with_capacity(1 + mimi_state.len());
     inputs.push(("latent".to_string(), latent_tensor.into()));
-    for (entry, val) in meta.mimi_state_manifest.iter().zip(mimi_state.into_iter()) {
+    for (entry, val) in meta.mimi_state_manifest.iter().zip(mimi_state) {
         inputs.push((entry.input_name.clone(), val.into()));
     }
 
@@ -791,16 +818,32 @@ fn replace_colons_digit_aware(input: &str, is_german: bool) -> String {
     out
 }
 
-pub fn prepare_text_prompt(raw: &str, meta: &PocketBundleMeta) -> (String, usize) {
-    prepare_text_prompt_for_lang(raw, meta, "")
-}
-
-pub fn prepare_text_prompt_for_lang(
+fn normalize_for_pocket_meta(
     raw: &str,
     meta: &PocketBundleMeta,
     iso3_lang: &str,
-) -> (String, usize) {
-    let mut text = raw
+    normalizer: &Normalizer,
+) -> String {
+    let pre = raw
+        .trim()
+        .replace(['\n', '\r'], " ")
+        .replace(['’', '‘'], "'")
+        .replace('…', "...");
+    if pre.is_empty() {
+        return String::new();
+    }
+    if let Some(lang) =
+        NormLanguage::from_code(&meta.language).or_else(|| NormLanguage::from_code(iso3_lang))
+    {
+        normalizer.normalize(&pre, lang)
+    } else {
+        pre
+    }
+}
+
+/// Applies Pocket-TTS-specific punctuation framing and short-input padding after normalization.
+pub fn finalize_pocket_chunk_prompt(normalized: &str, meta: &PocketBundleMeta) -> (String, usize) {
+    let mut text = normalized
         .trim()
         .replace(['\n', '\r'], " ")
         .replace(['’', '‘'], "'")
@@ -808,12 +851,6 @@ pub fn prepare_text_prompt_for_lang(
 
     if text.is_empty() {
         return (String::new(), 1);
-    }
-
-    if let Some(lang) =
-        NumberLang::from_lang_hint(&meta.language).or_else(|| NumberLang::from_lang_hint(iso3_lang))
-    {
-        text = verbalize_numbers_and_units(&text, lang);
     }
 
     let apply_multilingual_cleanup =
@@ -880,6 +917,19 @@ pub fn prepare_text_prompt_for_lang(
         text = format!("        {text}");
     }
     (text, frames_after_eos_guess)
+}
+
+pub fn prepare_text_prompt(raw: &str, meta: &PocketBundleMeta) -> (String, usize) {
+    prepare_text_prompt_for_lang(raw, meta, "")
+}
+
+pub fn prepare_text_prompt_for_lang(
+    raw: &str,
+    meta: &PocketBundleMeta,
+    iso3_lang: &str,
+) -> (String, usize) {
+    let normalized = normalize_for_pocket_meta(raw, meta, iso3_lang, &DEFAULT_POCKET_NORMALIZER);
+    finalize_pocket_chunk_prompt(&normalized, meta)
 }
 
 fn split_digit_aware(text: &str, delimiters: &[char], protected: &[char]) -> Vec<String> {
@@ -1153,5 +1203,44 @@ mod tests {
         let long_min = estimate_min_eos_step(long_prompt, 12.5, 110);
         assert!(long_min > short_min);
         assert!(long_min <= 55);
+    }
+
+    #[test]
+    fn pocket_engine_normalizes_german_reference_and_supports_runtime_lexicon() {
+        let meta = PocketBundleMeta {
+            language: "german".to_string(),
+            sample_rate: 24000,
+            frame_rate: 12.5,
+            samples_per_frame: 1920,
+            latent_dim: 32,
+            conditioning_dim: 1024,
+            pad_with_spaces_for_short_inputs: false,
+            remove_semicolons: true,
+            model_recommended_frames_after_eos: None,
+            max_token_per_chunk: 50,
+            flow_lm_state_manifest: Vec::new(),
+            mimi_state_manifest: Vec::new(),
+        };
+        let (out, _) = prepare_text_prompt(
+            "Das im Januar 2026 veröffentlichte Kyutai Pocket TTS ist unser neuestes Modell.",
+            &meta,
+        );
+        assert_eq!(
+            out,
+            "Das im Januar zweitausendsechsundzwanzig veröffentlichte Kjutai Pocket Teh Teh Ess ist unser neuestes Modell."
+        );
+        assert!(!out.chars().any(|c| c.is_ascii_digit()));
+
+        let env_holder = Arc::new(OrtEnvHolder::new(PathBuf::from("nonexistent.so")));
+        let engine = PocketTtsEngine::new(env_holder);
+        let added = engine
+            .load_lexicon_json(r#"{"de": {"gRPC": "Ge Err Pe Zeh"}}"#)
+            .unwrap();
+        assert_eq!(added, 1);
+        let guard = engine.normalizer.read().unwrap();
+        assert_eq!(
+            normalize_for_pocket_meta("Test über gRPC", &meta, "deu", &guard),
+            "Test über Ge Err Pe Zeh"
+        );
     }
 }

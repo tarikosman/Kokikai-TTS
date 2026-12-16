@@ -413,3 +413,22 @@ pub extern "system" fn Java_de_kokikaitts_android_KokikaiNative_nativeSetPreferr
         }
     }
 }
+
+#[no_mangle]
+pub extern "system" fn Java_de_kokikaitts_android_KokikaiNative_nativeLoadLexiconJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    json: JString,
+) -> jboolean {
+    let Some(rt) = RUNTIME.get() else {
+        return JNI_FALSE;
+    };
+    let payload = get_str(&mut env, &json);
+    match rt.load_lexicon_json(&payload) {
+        Ok(_) => JNI_TRUE,
+        Err(e) => {
+            log::error!("nativeLoadLexiconJson failed: {e}");
+            JNI_FALSE
+        }
+    }
+}

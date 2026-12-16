@@ -17,17 +17,12 @@ impl EngineKind {
 }
 
 /// Precision / quantization variant for multilingual Kokoro-82M ONNX models.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelPrecision {
+    #[default]
     Q8,
     Fp16,
-}
-
-impl Default for ModelPrecision {
-    fn default() -> Self {
-        Self::Q8
-    }
 }
 
 impl ModelPrecision {

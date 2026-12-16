@@ -25,8 +25,9 @@ pub fn normalize_text(raw: &str, iso3_lang: &str) -> String {
         .replace('\u{00A0}', " ")
         .replace(['\u{201E}', '\u{201C}', '\u{201D}', '«', '»'], "\"")
         .replace(['\u{2018}', '\u{2019}'], "'")
-        .replace(['\u{2013}', '\u{2014}'], " - ")
+        .replace(['\u{2212}', '\u{2010}', '\u{2011}', '\u{2012}', '\u{FE63}', '\u{FF0D}'], "-")
         .replace("...", "…");
+    s = normalize_kokoro_dashes(&s);
 
     s = normalize_currency_and_separators_for_phonemizer(&s, iso3_lang);
 
@@ -68,6 +69,32 @@ pub fn normalize_text(raw: &str, iso3_lang: &str) -> String {
         }
     }
     out.trim().to_string()
+}
+
+fn normalize_kokoro_dashes(input: &str) -> String {
+    if !input.contains('\u{2013}')
+        && !input.contains('\u{2014}')
+        && !input.contains('\u{2015}')
+        && !input.contains('\u{FE58}')
+    {
+        return input.to_string();
+    }
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len() + 8);
+    for (i, &ch) in chars.iter().enumerate() {
+        if matches!(ch, '\u{2013}' | '\u{2014}' | '\u{2015}' | '\u{FE58}') {
+            let prev_not_alnum = i == 0 || !chars[i - 1].is_alphanumeric();
+            let tight_digit = i + 1 < chars.len() && chars[i + 1].is_ascii_digit();
+            if prev_not_alnum && tight_digit {
+                out.push('-');
+            } else {
+                out.push_str(" - ");
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn expand_german_abbreviations(input: &str) -> String {
@@ -336,6 +363,10 @@ mod tests {
         assert!(out.contains("Euro"));
         assert!(out.contains("Prozent"));
         assert!(out.contains("und"));
+        assert_eq!(
+            normalize_text("einen realen Absturz von \u{2212}93 %", "deu"),
+            "einen realen Absturz von -93 Prozent"
+        );
     }
 
     #[test]

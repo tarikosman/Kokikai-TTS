@@ -27,6 +27,9 @@ pub enum TtsError {
     #[error("ONNX Runtime error: {0}")]
     Onnx(String),
 
+    #[error("Lexicon error: {0}")]
+    Lexicon(String),
+
     #[error("Synthesis cancelled")]
     SynthesisCancelled,
 

@@ -559,3 +559,57 @@ fn handles_all_unicode_hyphen_dash_and_minus_variants() {
         "Ergebnis, dreiundneunzig Prozent stimmten zu."
     );
 }
+
+#[test]
+fn language_independent_cleanup_and_language_dependent_numbers_across_all_languages() {
+    let norm = Normalizer::default();
+
+    // Language-independent cleanup (NBSP, narrow NBSP, thin/em spaces, soft hyphen, ZWSP,
+    // Unicode hyphen, em-dash, math minus) works identically across all 6 languages,
+    // while `21` and `-93 %` are expanded language-dependently.
+    let cases = [
+        (Language::De, "einundzwanzig", "minus dreiundneunzig Prozent"),
+        (Language::En, "twenty one", "minus ninety three percent"),
+        (Language::Es, "veintiuno", "menos noventa y tres por ciento"),
+        (Language::Fr, "vingt et un", "moins quatre-vingt-treize pour cent"),
+        (Language::It, "ventuno", "meno novantatré per cento"),
+        (Language::Pt, "vinte e um", "menos noventa e três por cento"),
+    ];
+
+    for (lang, exp_21, exp_pct) in cases {
+        let raw = "Test\u{00A0}21\u{202F}\u{2014}\u{2009}sub\u{00AD}word\u{200B}\u{2010}x\u{2003}y\u{00A0}\u{2212}93\u{202F}%";
+        let out = norm.normalize(raw, lang);
+        assert!(
+            out.contains(exp_21),
+            "expected '{exp_21}' for {lang:?}, got: {out}"
+        );
+        assert!(
+            out.contains(exp_pct),
+            "expected '{exp_pct}' for {lang:?}, got: {out}"
+        );
+        assert!(
+            out.contains("subword-x y"),
+            "expected unified invisible/space/hyphen cleanup for {lang:?}, got: {out}"
+        );
+        assert!(!out.contains('\u{00A0}'));
+        assert!(!out.contains('\u{202F}'));
+        assert!(!out.contains('\u{00AD}'));
+        assert!(!out.contains('\u{200B}'));
+    }
+}
+
+#[test]
+fn spanish_failing_sentence_preserves_nfc_diacritics_and_tilde_n() {
+    let norm = Normalizer::default();
+    let nfc = "De manera que, al enterarme de la posibilidad de conseguir un líquido capaz de prolongar muchos años mi existencia, resolví dedicarme en cuerpo y alma a su fabricación.";
+    // NFD decomposed form: i+\u{0301}, n+\u{0303}, i+\u{0301}, o+\u{0301}
+    let nfd = "De manera que, al enterarme de la posibilidad de conseguir un li\u{0301}quido capaz de prolongar muchos an\u{0303}os mi existencia, resolvi\u{0301} dedicarme en cuerpo y alma a su fabricacio\u{0301}n.";
+
+    let out_nfc = norm.normalize(nfc, Language::Es);
+    let out_nfd = norm.normalize(nfd, Language::Es);
+
+    assert_eq!(out_nfc, nfc);
+    assert_eq!(out_nfd, nfc);
+    assert!(out_nfd.contains("años"));
+    assert!(!out_nfd.contains("anos"));
+}

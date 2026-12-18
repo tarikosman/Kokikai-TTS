@@ -21,8 +21,13 @@ pub struct TextChunk {
 
 /// Normalize raw TTS input text for clean phonemization in German, English, and other languages.
 pub fn normalize_text(raw: &str, iso3_lang: &str) -> String {
-    let mut s = raw
-        .replace('\u{00A0}', " ")
+    let composed = tts_normalizer::cleanup::compose_latin_nfc(raw);
+    let spaced = tts_normalizer::cleanup::normalize_unicode_spaces(&composed);
+    let cleaned: String = spaced
+        .chars()
+        .filter(|&ch| !tts_normalizer::cleanup::is_invisible_or_control(ch))
+        .collect();
+    let mut s = cleaned
         .replace(['\u{201E}', '\u{201C}', '\u{201D}', '«', '»'], "\"")
         .replace(['\u{2018}', '\u{2019}'], "'")
         .replace(['\u{2212}', '\u{2010}', '\u{2011}', '\u{2012}', '\u{FE63}', '\u{FF0D}'], "-")
@@ -416,5 +421,15 @@ mod tests {
             chunks.iter().any(|c| c.text.contains("16,500")),
             "number 16,500 was split across chunks: {chunks:?}"
         );
+    }
+
+    #[test]
+    fn kokoro_normalizes_nfd_spanish_and_unicode_spaces_language_independently() {
+        let nfd = "muchos\u{202F}an\u{0303}os,\u{2009}li\u{0301}quido\u{00AD}s\u{200B} y fabricacio\u{0301}n";
+        let out = normalize_text(nfd, "spa");
+        assert_eq!(out, "muchos años, líquidos y fabricación");
+        assert!(!out.contains('\u{202F}'));
+        assert!(!out.contains('\u{00AD}'));
+        assert!(!out.contains('\u{200B}'));
     }
 }

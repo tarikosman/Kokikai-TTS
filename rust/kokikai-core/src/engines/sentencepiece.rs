@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -21,8 +21,10 @@ struct PieceEntry {
 pub struct SentencePieceTokenizer {
     pieces: Vec<PieceEntry>,
     piece_to_id: HashMap<String, i64>,
+    known_chars: HashSet<char>,
     byte_tokens: [Option<i64>; 256],
     unk_id: i64,
+    unk_score: f32,
     max_piece_len: usize,
 }
 
@@ -91,9 +93,11 @@ impl SentencePieceTokenizer {
         }
 
         let mut piece_to_id = HashMap::with_capacity(pieces.len());
+        let mut known_chars = HashSet::new();
         let mut byte_tokens = [None; 256];
         let mut unk_id = 0i64;
         let mut max_piece_len = 1usize;
+        let mut min_normal_score = f32::INFINITY;
 
         for (idx, entry) in pieces.iter().enumerate() {
             let id = idx as i64;
@@ -106,15 +110,29 @@ impl SentencePieceTokenizer {
             }
             if matches!(entry.piece_type, PIECE_TYPE_NORMAL | PIECE_TYPE_USER_DEFINED) {
                 max_piece_len = max_piece_len.max(entry.piece.len());
+                for ch in entry.piece.chars() {
+                    known_chars.insert(ch);
+                }
                 piece_to_id.insert(entry.piece.clone(), id);
+                if entry.piece_type == PIECE_TYPE_NORMAL && entry.score.is_finite() {
+                    min_normal_score = min_normal_score.min(entry.score);
+                }
             }
         }
+
+        let unk_score = if min_normal_score.is_finite() {
+            min_normal_score - 10.0
+        } else {
+            -10.0
+        };
 
         Ok(Self {
             pieces,
             piece_to_id,
+            known_chars,
             byte_tokens,
             unk_id,
+            unk_score,
             max_piece_len,
         })
     }
@@ -125,6 +143,10 @@ impl SentencePieceTokenizer {
 
     pub fn is_empty(&self) -> bool {
         self.pieces.is_empty()
+    }
+
+    pub fn contains_char(&self, ch: char) -> bool {
+        self.known_chars.contains(&ch)
     }
 
     /// Normalize and encode text using exact SentencePiece Unigram Viterbi DP with byte fallback.
@@ -177,7 +199,7 @@ impl SentencePieceTokenizer {
                 .map(|c| start + c.len_utf8())
                 .unwrap_or(start + 1);
             if !matched_any || !best_score[next_char_end].is_finite() {
-                let cand = best_score[start] - 10.0;
+                let cand = best_score[start] + self.unk_score;
                 if cand > best_score[next_char_end] {
                     best_score[next_char_end] = cand;
                     best_prev[next_char_end] = (start, None);
@@ -248,9 +270,10 @@ impl SentencePieceTokenizer {
 }
 
 fn normalize_sentencepiece_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 4);
+    let composed = tts_normalizer::cleanup::compose_latin_nfc(text);
+    let mut out = String::with_capacity(composed.len() + 4);
     let mut prev_space = true; // Insert leading '▁' on first non-whitespace token
-    for ch in text.trim().chars() {
+    for ch in composed.trim().chars() {
         if ch.is_whitespace() {
             if !prev_space {
                 out.push('▁');
@@ -416,5 +439,34 @@ mod tests {
         assert_eq!(tok.encode("grü"), vec![7, 2, 3]);
         assert_eq!(tok.decode(&[6, 8]), "Hallo!");
         assert_eq!(tok.decode(&[7, 2, 3]), "grü");
+    }
+
+    #[test]
+    fn composes_nfd_and_uses_min_score_unk_penalty() {
+        let proto = build_test_model_proto(&[
+            ("<unk>", 0.0, PIECE_TYPE_UNKNOWN),
+            ("<s>", 0.0, PIECE_TYPE_CONTROL),
+            ("<0x61>", 0.0, PIECE_TYPE_BYTE),
+            ("<0xC3>", 0.0, PIECE_TYPE_BYTE),
+            ("<0xB1>", 0.0, PIECE_TYPE_BYTE),
+            ("<0xCC>", 0.0, PIECE_TYPE_BYTE),
+            ("<0x83>", 0.0, PIECE_TYPE_BYTE),
+            ("▁", -1.0, PIECE_TYPE_NORMAL),
+            ("a", -2.0, PIECE_TYPE_NORMAL),
+            ("ñ", -12.5, PIECE_TYPE_NORMAL),
+            ("o", -2.0, PIECE_TYPE_NORMAL),
+            ("s", -2.0, PIECE_TYPE_NORMAL),
+        ]);
+
+        let tok = SentencePieceTokenizer::from_bytes(&proto).unwrap();
+        assert!(tok.contains_char('ñ'));
+        assert!(!tok.contains_char('Ñ'));
+
+        // Even though `ñ` has score -12.5 (< -10.0), unk_score is -22.5, so `ñ` (id 9)
+        // must be selected rather than byte fallback, and NFD `n\u{0303}` must compose to `ñ`.
+        let nfc_ids = tok.encode("años");
+        let nfd_ids = tok.encode("an\u{0303}os");
+        assert_eq!(nfc_ids, vec![7, 8, 9, 10, 11]);
+        assert_eq!(nfd_ids, nfc_ids);
     }
 }

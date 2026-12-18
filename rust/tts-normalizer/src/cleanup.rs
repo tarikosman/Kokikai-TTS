@@ -15,17 +15,162 @@ static RE_MD_BULLET: LazyLock<Regex> =
 static RE_MULTI_SPACE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[ \t]{2,}").expect("valid multi space regex"));
 
+/// Returns `true` for Unicode horizontal space characters that should normalize to ASCII `' '`.
+pub fn is_unicode_horizontal_space(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+    )
+}
+
+/// Normalizes line endings (`\r\n` / `\r` -> `\n`) and Unicode horizontal spaces to ASCII `' '`.
+pub fn normalize_unicode_spaces(input: &str) -> String {
+    if !input.contains('\r') && !input.chars().any(is_unicode_horizontal_space) {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else if is_unicode_horizontal_space(ch) {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Composes decomposed Latin base + combining diacritic sequences into canonical NFC codepoints
+/// without dropping any uncomposed characters.
+pub fn compose_latin_nfc(input: &str) -> String {
+    if !input.chars().any(|c| ('\u{0300}'..='\u{036F}').contains(&c)) {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(&comb) = chars.peek() {
+            if let Some(composed) = compose_latin_pair(ch, comb) {
+                chars.next();
+                // Handle rare stacked combining marks if a second mark follows? Single pair suffices for standard Latin NFD,
+                // and any remaining marks are preserved untouched on subsequent iterations.
+                out.push(composed);
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn compose_latin_pair(base: char, comb: char) -> Option<char> {
+    match comb {
+        '\u{0301}' => match base {
+            'A' => Some('Á'),
+            'E' => Some('É'),
+            'I' => Some('Í'),
+            'O' => Some('Ó'),
+            'U' => Some('Ú'),
+            'Y' => Some('Ý'),
+            'C' => Some('Ć'),
+            'N' => Some('Ń'),
+            'S' => Some('Ś'),
+            'Z' => Some('Ź'),
+            'a' => Some('á'),
+            'e' => Some('é'),
+            'i' => Some('í'),
+            'o' => Some('ó'),
+            'u' => Some('ú'),
+            'y' => Some('ý'),
+            'c' => Some('ć'),
+            'n' => Some('ń'),
+            's' => Some('ś'),
+            'z' => Some('ź'),
+            _ => None,
+        },
+        '\u{0300}' => match base {
+            'A' => Some('À'),
+            'E' => Some('È'),
+            'I' => Some('Ì'),
+            'O' => Some('Ò'),
+            'U' => Some('Ù'),
+            'a' => Some('à'),
+            'e' => Some('è'),
+            'i' => Some('ì'),
+            'o' => Some('ò'),
+            'u' => Some('ù'),
+            _ => None,
+        },
+        '\u{0302}' => match base {
+            'A' => Some('Â'),
+            'E' => Some('Ê'),
+            'I' => Some('Î'),
+            'O' => Some('Ô'),
+            'U' => Some('Û'),
+            'a' => Some('â'),
+            'e' => Some('ê'),
+            'i' => Some('î'),
+            'o' => Some('ô'),
+            'u' => Some('û'),
+            _ => None,
+        },
+        '\u{0303}' => match base {
+            'A' => Some('Ã'),
+            'N' => Some('Ñ'),
+            'O' => Some('Õ'),
+            'a' => Some('ã'),
+            'n' => Some('ñ'),
+            'o' => Some('õ'),
+            _ => None,
+        },
+        '\u{0308}' => match base {
+            'A' => Some('Ä'),
+            'E' => Some('Ë'),
+            'I' => Some('Ï'),
+            'O' => Some('Ö'),
+            'U' => Some('Ü'),
+            'Y' => Some('Ÿ'),
+            'a' => Some('ä'),
+            'e' => Some('ë'),
+            'i' => Some('ï'),
+            'o' => Some('ö'),
+            'u' => Some('ü'),
+            'y' => Some('ÿ'),
+            _ => None,
+        },
+        '\u{030A}' => match base {
+            'A' => Some('Å'),
+            'a' => Some('å'),
+            _ => None,
+        },
+        '\u{0327}' => match base {
+            'C' => Some('Ç'),
+            'c' => Some('ç'),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Step 1: Unicode normalization, markup/emoji stripping, quote & dash cleanup.
 pub fn pre_clean(raw: &str, emoji_strategy: EmojiStrategy) -> String {
     if raw.is_empty() {
         return String::new();
     }
 
-    // 1. Normalize line endings and special spaces.
-    let mut s = raw
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace(['\u{00A0}', '\u{202F}', '\u{2007}', '\u{2009}'], " ");
+    // 1. Compose decomposed Latin characters (NFD -> NFC) and normalize line endings / special spaces.
+    let composed = compose_latin_nfc(raw);
+    let mut s = normalize_unicode_spaces(&composed);
 
     // 2. Strip keycap emoji sequences BEFORE stripping FE0F/emojis so `1️⃣` leaves no stray `1`.
     if emoji_strategy == EmojiStrategy::Remove && s.contains('\u{20E3}') {
@@ -294,7 +439,7 @@ fn normalize_dashes_contextually(input: &str) -> String {
     out
 }
 
-fn is_invisible_or_control(ch: char) -> bool {
+pub fn is_invisible_or_control(ch: char) -> bool {
     if matches!(
         ch,
         '\u{00AD}'

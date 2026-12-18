@@ -411,6 +411,7 @@ impl PocketTtsEngine {
             normalize_for_pocket_meta(text, &bundle.meta, spec.iso3_lang, norm_ref)
         };
         let (prepared, _) = finalize_pocket_chunk_prompt(&normalized_text, &bundle.meta);
+        let prepared = sanitize_for_pocket_tokenizer(&prepared, &bundle.tokenizer);
         if prepared.is_empty() {
             return Ok(SynthesisStats {
                 voice_id: spec.id.to_string(),
@@ -422,12 +423,25 @@ impl PocketTtsEngine {
             });
         }
 
-        let text_chunks = split_pocket_chunks(&prepared, &bundle.tokenizer, bundle.meta.max_token_per_chunk);
+        let effective_max_tokens = if !bundle.meta.language.is_empty()
+            && !bundle.meta.language.starts_with("english")
+        {
+            bundle.meta.max_token_per_chunk.min(36)
+        } else {
+            bundle.meta.max_token_per_chunk
+        };
+        let text_chunks = split_pocket_chunks(&prepared, &bundle.tokenizer, effective_max_tokens);
         let speed_clamped = speed.clamp(0.5, 2.0);
         let mut ttfa_ms: Option<u64> = None;
         let mut total_inference_ms: u64 = 0;
         let mut total_pcm_bytes: usize = 0;
         let mut emitted_chunks: usize = 0;
+
+        let mut mimi_state: Vec<DynValue> = bundle
+            .mimi_template
+            .iter()
+            .map(|t| t.to_dyn_value())
+            .collect::<Result<Vec<_>>>()?;
 
         let mut rng = FastRng::new(0x9E37_79B9_7F4A_7C15 ^ text.len() as u64);
 
@@ -436,7 +450,8 @@ impl PocketTtsEngine {
                 return Err(TtsError::SynthesisCancelled);
             }
 
-            let (prompt, eos_guess) = finalize_pocket_chunk_prompt(&chunk_text, &bundle.meta);
+            let (raw_prompt, eos_guess) = finalize_pocket_chunk_prompt(&chunk_text, &bundle.meta);
+            let prompt = sanitize_for_pocket_tokenizer(&raw_prompt, &bundle.tokenizer);
             let default_tail = if eos_guess >= 3 {
                 eos_guess + 3
             } else {
@@ -452,12 +467,6 @@ impl PocketTtsEngine {
             }
 
             let mut flow_state: Vec<DynValue> = voice_flow_template
-                .iter()
-                .map(|t| t.to_dyn_value())
-                .collect::<Result<Vec<_>>>()?;
-
-            let mut mimi_state: Vec<DynValue> = bundle
-                .mimi_template
                 .iter()
                 .map(|t| t.to_dyn_value())
                 .collect::<Result<Vec<_>>>()?;
@@ -660,7 +669,7 @@ impl PocketTtsEngine {
 
             if pending_count > 0 && !cancel.load(Ordering::Relaxed) {
                 let t_tail = Instant::now();
-                let (pcm, _next_mimi) = decode_mimi_chunk(
+                let (pcm, next_mimi) = decode_mimi_chunk(
                     &mut bundle.mimi_decoder,
                     &bundle.meta,
                     &pending_latents,
@@ -668,6 +677,7 @@ impl PocketTtsEngine {
                     mimi_state,
                     speed_clamped,
                 )?;
+                mimi_state = next_mimi;
                 total_inference_ms += t_tail.elapsed().as_millis() as u64;
                 if !pcm.is_empty() {
                     emitted_chunks += 1;
@@ -837,7 +847,62 @@ fn normalize_for_pocket_meta(
     {
         normalizer.normalize(&pre, lang)
     } else {
-        pre
+        let cleaned = tts_normalizer::cleanup::pre_clean(&pre, normalizer.config().emoji_strategy);
+        tts_normalizer::cleanup::final_cleanup(&cleaned)
+    }
+}
+
+/// Sanitizes normalized text against a Pocket TTS `SentencePieceTokenizer` vocabulary so
+/// out-of-vocabulary characters (such as Spanish `Á/É/Í/Ó/Ú/Ñ`, `ü`, `-`, `'`) never trigger
+/// raw UTF-8 byte-fallback `<0x..>` tokens while preserving all native diacritics (`á`, `é`, `í`,
+/// `ó`, `ú`, `ñ`, `¿`) intact.
+pub fn sanitize_for_pocket_tokenizer(text: &str, tokenizer: &SentencePieceTokenizer) -> String {
+    let composed = tts_normalizer::cleanup::compose_latin_nfc(text);
+    let mut out = String::with_capacity(composed.len());
+
+    for ch in composed.chars() {
+        if ch.is_whitespace() || tokenizer.contains_char(ch) {
+            out.push(ch);
+        } else if ch.is_uppercase() {
+            let lower: String = ch.to_lowercase().collect();
+            if !lower.is_empty() && lower.chars().all(|lc| tokenizer.contains_char(lc)) {
+                out.push_str(&lower);
+            } else {
+                push_oov_latin_fallback(&mut out, ch);
+            }
+        } else if ch == '-' {
+            out.push(' ');
+        } else if ch == '\'' {
+            // Omit apostrophes when absent from the tokenizer vocabulary to avoid <0x27> fallback.
+        } else {
+            push_oov_latin_fallback(&mut out, ch);
+        }
+    }
+
+    let mut collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    loop {
+        let next = collapsed
+            .replace(" ,", ",")
+            .replace(" .", ".")
+            .replace(" ?", "?");
+        if next == collapsed {
+            break;
+        }
+        collapsed = next;
+    }
+    collapsed
+}
+
+fn push_oov_latin_fallback(out: &mut String, ch: char) {
+    match ch {
+        'ü' | 'Ü' => out.push('u'),
+        'ë' | 'Ë' => out.push('e'),
+        'ï' | 'Ï' => out.push('i'),
+        'ç' | 'Ç' => out.push('c'),
+        'œ' | 'Œ' => out.push_str("oe"),
+        'æ' | 'Æ' => out.push_str("ae"),
+        'ß' => out.push_str("ss"),
+        _ => out.push(ch),
     }
 }
 
@@ -861,11 +926,12 @@ pub fn finalize_pocket_chunk_prompt(normalized: &str, meta: &PocketBundleMeta) -
             .replace('!', ".")
             .replace([';', '–', '—'], ",")
             .replace('/', " ");
+        let preserve_inverted_q = meta.language.starts_with("spanish");
         text.retain(|c| {
             !matches!(
                 c,
-                '"' | '“' | '”' | '„' | '«' | '»' | '(' | ')' | '[' | ']' | '¡' | '¿' | '*'
-            )
+                '"' | '“' | '”' | '„' | '«' | '»' | '(' | ')' | '[' | ']' | '¡' | '*'
+            ) && (c != '¿' || preserve_inverted_q)
         });
     }
 
@@ -960,6 +1026,35 @@ fn split_digit_aware(text: &str, delimiters: &[char], protected: &[char]) -> Vec
     parts
 }
 
+fn split_clause_by_words(
+    clause: &str,
+    tokenizer: &SentencePieceTokenizer,
+    max_tok: usize,
+) -> Vec<String> {
+    if tokenizer.encode(clause).len() <= max_tok {
+        return vec![clause.to_string()];
+    }
+    let mut pieces = Vec::new();
+    let mut cur = String::new();
+    for word in clause.split_whitespace() {
+        let candidate = if cur.is_empty() {
+            word.to_string()
+        } else {
+            format!("{cur} {word}")
+        };
+        if tokenizer.encode(&candidate).len() > max_tok && !cur.is_empty() {
+            pieces.push(std::mem::take(&mut cur));
+            cur = word.to_string();
+        } else {
+            cur = candidate;
+        }
+    }
+    if !cur.is_empty() {
+        pieces.push(cur);
+    }
+    pieces
+}
+
 fn split_pocket_chunks(
     text: &str,
     tokenizer: &SentencePieceTokenizer,
@@ -981,16 +1076,18 @@ fn split_pocket_chunks(
             }
             let mut sub = String::new();
             for c in split_digit_aware(&s, &[',', ';', ':'], &[',', ':']) {
-                let candidate = if sub.is_empty() {
-                    c.clone()
-                } else {
-                    format!("{sub} {c}")
-                };
-                if tokenizer.encode(&candidate).len() > max_tok && !sub.is_empty() {
-                    chunks.push(std::mem::take(&mut sub));
-                    sub = c;
-                } else {
-                    sub = candidate;
+                for piece in split_clause_by_words(&c, tokenizer, max_tok) {
+                    let candidate = if sub.is_empty() {
+                        piece.clone()
+                    } else {
+                        format!("{sub} {piece}")
+                    };
+                    if tokenizer.encode(&candidate).len() > max_tok && !sub.is_empty() {
+                        chunks.push(std::mem::take(&mut sub));
+                        sub = piece;
+                    } else {
+                        sub = candidate;
+                    }
                 }
             }
             if !sub.is_empty() {
@@ -1242,5 +1339,143 @@ mod tests {
             normalize_for_pocket_meta("Test über gRPC", &meta, "deu", &guard),
             "Test über Ge Err Pe Zeh"
         );
+    }
+
+    fn build_spanish_like_tokenizer() -> SentencePieceTokenizer {
+        fn push_varint(out: &mut Vec<u8>, mut val: u64) {
+            loop {
+                let mut b = (val & 0x7f) as u8;
+                val >>= 7;
+                if val != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if val == 0 {
+                    break;
+                }
+            }
+        }
+
+        let mut model = Vec::new();
+        let mut add_piece = |piece: &str, score: f32, ptype: u32| {
+            let mut sub = Vec::new();
+            push_varint(&mut sub, (1 << 3) | 2);
+            push_varint(&mut sub, piece.len() as u64);
+            sub.extend_from_slice(piece.as_bytes());
+            push_varint(&mut sub, (2 << 3) | 5);
+            sub.extend_from_slice(&score.to_le_bytes());
+            push_varint(&mut sub, 3 << 3);
+            push_varint(&mut sub, ptype as u64);
+
+            push_varint(&mut model, (1 << 3) | 2);
+            push_varint(&mut model, sub.len() as u64);
+            model.extend_from_slice(&sub);
+        };
+
+        add_piece("<unk>", 0.0, 2);
+        add_piece("<s>", 0.0, 3);
+        for b in 0u8..=255 {
+            add_piece(&format!("<0x{b:02X}>"), 0.0, 6);
+        }
+        // Mirror spanish/tokenizer.model's exact character inventory:
+        // has `á é í ó ú ñ ¿` and `A..J L..W Y`, lacks `Á É Í Ó Ú Ñ ü - '`
+        let vocab_chars = ",.0123456789?ABCDEFGHIJLMNOPQRSTUVWYabcdefghijklmnopqrstuvwxyz¿áéíñóú▁";
+        for ch in vocab_chars.chars() {
+            let mut buf = [0u8; 4];
+            add_piece(ch.encode_utf8(&mut buf), -5.0, 1);
+        }
+        // Add common multi-char Spanish pieces to test realistic chunk counts
+        for piece in [
+            "▁De", "▁manera", "▁que", "▁al", "▁de", "▁la", "▁un", "▁mi", "▁en", "▁y", "▁a", "▁su",
+            "▁capaz", "▁muchos", "▁años", "▁alma", "▁cuerpo", "▁¿", "ación", "idad",
+        ] {
+            add_piece(piece, -2.5, 1);
+        }
+
+        SentencePieceTokenizer::from_bytes(&model).unwrap()
+    }
+
+    #[test]
+    fn spanish_pocket_pipeline_sanitizes_oov_preserves_tilde_n_and_chunks_safely() {
+        let tok = build_spanish_like_tokenizer();
+        let es_meta = PocketBundleMeta {
+            language: "spanish".to_string(),
+            sample_rate: 24000,
+            frame_rate: 12.5,
+            samples_per_frame: 1920,
+            latent_dim: 32,
+            conditioning_dim: 1024,
+            pad_with_spaces_for_short_inputs: false,
+            remove_semicolons: false,
+            model_recommended_frames_after_eos: None,
+            max_token_per_chunk: 50,
+            flow_lm_state_manifest: Vec::new(),
+            mimi_state_manifest: Vec::new(),
+        };
+
+        // 1. Failing Spanish sentence (both NFC and NFD)
+        let nfc = "De manera que, al enterarme de la posibilidad de conseguir un líquido capaz de prolongar muchos años mi existencia, resolví dedicarme en cuerpo y alma a su fabricación.";
+        let nfd = "De manera que, al enterarme de la posibilidad de conseguir un li\u{0301}quido capaz de prolongar muchos an\u{0303}os mi existencia, resolvi\u{0301} dedicarme en cuerpo y alma a su fabricacio\u{0301}n.";
+
+        for input in [nfc, nfd] {
+            let (raw_prepared, _) = prepare_text_prompt_for_lang(input, &es_meta, "spa");
+            let prepared = sanitize_for_pocket_tokenizer(&raw_prepared, &tok);
+            assert!(prepared.contains("años"));
+            assert!(prepared.contains("líquido"));
+            assert!(prepared.contains("resolví"));
+            assert!(prepared.contains("fabricación"));
+
+            let chunks = split_pocket_chunks(&prepared, &tok, es_meta.max_token_per_chunk.min(36));
+            assert!(
+                chunks.len() >= 2,
+                "expected multi-chunk clause split under <=36 token cap, got {chunks:?}"
+            );
+            for chunk in &chunks {
+                assert!(
+                    tok.encode(chunk).len() <= 36,
+                    "raw chunk exceeded 36 tokens: {chunk}"
+                );
+                let (p, _) = finalize_pocket_chunk_prompt(chunk, &es_meta);
+                let final_prompt = sanitize_for_pocket_tokenizer(&p, &tok);
+                let ids = tok.encode(&final_prompt);
+                assert!(
+                    ids.len() <= 37 && ids.len() <= es_meta.max_token_per_chunk,
+                    "finalized chunk exceeded limit ({}): {final_prompt}",
+                    ids.len()
+                );
+                // Byte fallback tokens are ids 2..=257
+                assert!(
+                    ids.iter().all(|&id| id >= 258),
+                    "unexpected byte-fallback token in {ids:?} for {final_prompt:?}"
+                );
+            }
+        }
+
+        // 2. OOV uppercase accented letters map to native lowercase (preserving ñ and accents)
+        let (p_oov, _) = prepare_text_prompt_for_lang("Ñandú, Último, Éste, ¿Cómo?", &es_meta, "spa");
+        let s_oov = sanitize_for_pocket_tokenizer(&p_oov, &tok);
+        assert_eq!(s_oov, "ñandú, último, éste, ¿Cómo?");
+        assert!(tok.encode(&s_oov).iter().all(|&id| id >= 258));
+
+        // 3. Rare OOV `ü`, `-`, `'` sanitize without byte fallback
+        let (p_special, _) = prepare_text_prompt_for_lang(
+            "El pingüino hispano-americano d'Orsay.",
+            &es_meta,
+            "spa",
+        );
+        let s_special = sanitize_for_pocket_tokenizer(&p_special, &tok);
+        assert_eq!(s_special, "El pinguino hispano americano dOrsay.");
+        assert!(tok.encode(&s_special).iter().all(|&id| id >= 258));
+
+        // 4. Word-boundary fallback when a long commaless clause exceeds max_tok
+        let long_clause = "De manera que al enterarme de la posibilidad de conseguir un liquido capaz de prolongar muchos años mi existencia.";
+        let word_chunks = split_pocket_chunks(long_clause, &tok, 24);
+        assert!(word_chunks.len() >= 2);
+        for c in &word_chunks {
+            assert!(
+                tok.encode(c).len() <= 24,
+                "word-split chunk exceeded 24 tokens: {c}"
+            );
+        }
     }
 }

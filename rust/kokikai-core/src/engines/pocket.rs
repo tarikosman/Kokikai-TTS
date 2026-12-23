@@ -22,6 +22,7 @@ static DEFAULT_POCKET_NORMALIZER: LazyLock<Normalizer> = LazyLock::new(Normalize
 const PCM_STREAM_FRAME_BYTES: usize = 4096;
 const FIRST_DECODE_FRAMES: usize = 2; // 160 ms ultra-low TTFA
 const STREAM_DECODE_FRAMES: usize = 4; // 320 ms steady-state streaming blocks
+const CHUNK_EDGE_FADE_SAMPLES: usize = 120; // 5 ms smooth fade at chunk boundaries (24 kHz)
 const DEFAULT_TEMPERATURE: f32 = 0.3;
 const EOS_LOGIT_THRESHOLD: f32 = -4.0;
 const MIN_FRAMES_BEFORE_EOS: usize = 6;
@@ -437,18 +438,25 @@ impl PocketTtsEngine {
         let mut total_pcm_bytes: usize = 0;
         let mut emitted_chunks: usize = 0;
 
-        let mut mimi_state: Vec<DynValue> = bundle
-            .mimi_template
-            .iter()
-            .map(|t| t.to_dyn_value())
-            .collect::<Result<Vec<_>>>()?;
-
         let mut rng = FastRng::new(0x9E37_79B9_7F4A_7C15 ^ text.len() as u64);
+        let chunk_count = text_chunks.len();
 
-        for chunk_text in text_chunks {
+        for (chunk_idx, chunk_text) in text_chunks.into_iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(TtsError::SynthesisCancelled);
             }
+
+            let is_first_chunk = chunk_idx == 0;
+            let is_last_chunk = chunk_idx + 1 == chunk_count;
+            let mut smoother = ChunkAudioSmoother::new(!is_first_chunk, !is_last_chunk);
+
+            // Reset Mimi decoder state alongside flow_state at every chunk boundary so
+            // Chunk N+1's first latent never collides with Chunk N's residual conv/KV state.
+            let mut mimi_state: Vec<DynValue> = bundle
+                .mimi_template
+                .iter()
+                .map(|t| t.to_dyn_value())
+                .collect::<Result<Vec<_>>>()?;
 
             let (raw_prompt, eos_guess) = finalize_pocket_chunk_prompt(&chunk_text, &bundle.meta);
             let prompt = sanitize_for_pocket_tokenizer(&raw_prompt, &bundle.tokenizer);
@@ -465,6 +473,14 @@ impl PocketTtsEngine {
             if token_ids.is_empty() {
                 continue;
             }
+            log::info!(
+                "Pocket chunk {}/{}: {} tokens, frames_after_eos={}, text={:?}",
+                chunk_idx + 1,
+                chunk_count,
+                token_ids.len(),
+                frames_after_eos,
+                prompt
+            );
 
             let mut flow_state: Vec<DynValue> = voice_flow_template
                 .iter()
@@ -638,7 +654,7 @@ impl PocketTtsEngine {
                 };
 
                 if pending_count >= threshold {
-                    let (pcm, next_mimi) = decode_mimi_chunk(
+                    let (samples, next_mimi) = decode_mimi_chunk(
                         &mut bundle.mimi_decoder,
                         &bundle.meta,
                         &pending_latents,
@@ -651,6 +667,7 @@ impl PocketTtsEngine {
                     pending_count = 0;
                     total_inference_ms += t_frame.elapsed().as_millis() as u64;
 
+                    let pcm = smoother.push_block(&samples);
                     if !pcm.is_empty() {
                         first_emitted = true;
                         emitted_chunks += 1;
@@ -669,7 +686,7 @@ impl PocketTtsEngine {
 
             if pending_count > 0 && !cancel.load(Ordering::Relaxed) {
                 let t_tail = Instant::now();
-                let (pcm, next_mimi) = decode_mimi_chunk(
+                let (samples, _next_mimi) = decode_mimi_chunk(
                     &mut bundle.mimi_decoder,
                     &bundle.meta,
                     &pending_latents,
@@ -677,8 +694,8 @@ impl PocketTtsEngine {
                     mimi_state,
                     speed_clamped,
                 )?;
-                mimi_state = next_mimi;
                 total_inference_ms += t_tail.elapsed().as_millis() as u64;
+                let pcm = smoother.push_block(&samples);
                 if !pcm.is_empty() {
                     emitted_chunks += 1;
                     if ttfa_ms.is_none() {
@@ -688,6 +705,30 @@ impl PocketTtsEngine {
                         return Err(TtsError::SynthesisCancelled);
                     }
                     total_pcm_bytes += pcm.len();
+                }
+            }
+
+            if !cancel.load(Ordering::Relaxed) {
+                let tail_pcm = smoother.finish();
+                if !tail_pcm.is_empty() {
+                    if ttfa_ms.is_none() {
+                        ttfa_ms = Some(start_all.elapsed().as_millis() as u64);
+                    }
+                    if !emit_pcm_frames(&tail_pcm, &cancel, &mut on_pcm_chunk) {
+                        return Err(TtsError::SynthesisCancelled);
+                    }
+                    total_pcm_bytes += tail_pcm.len();
+                }
+
+                if !is_last_chunk {
+                    let pause_samples = inter_chunk_pause_samples(&chunk_text, speed_clamped);
+                    if pause_samples > 0 {
+                        let silence = vec![0u8; pause_samples * 2];
+                        if !emit_pcm_frames(&silence, &cancel, &mut on_pcm_chunk) {
+                            return Err(TtsError::SynthesisCancelled);
+                        }
+                        total_pcm_bytes += silence.len();
+                    }
                 }
             }
         }
@@ -718,7 +759,7 @@ fn decode_mimi_chunk(
     frame_count: usize,
     mimi_state: Vec<DynValue>,
     speed: f32,
-) -> Result<(Vec<u8>, Vec<DynValue>)> {
+) -> Result<(Vec<f32>, Vec<DynValue>)> {
     let latent_tensor = Tensor::from_array(([1usize, frame_count, meta.latent_dim], latents.to_vec()))
         .map_err(|e| TtsError::Onnx(format!("mimi latent tensor error: {e}")))?;
 
@@ -737,15 +778,99 @@ fn decode_mimi_chunk(
         .try_extract_tensor::<f32>()
         .map_err(|e| TtsError::Onnx(format!("extract mimi audio failed: {e}")))?;
 
-    let pcm = if (speed - 1.0).abs() > 0.05 {
-        let resampled = linear_speed_resample(audio_slice, speed);
-        f32_to_pcm16_le(&resampled)
+    let samples = if (speed - 1.0).abs() > 0.05 {
+        linear_speed_resample(audio_slice, speed)
     } else {
-        f32_to_pcm16_le(audio_slice)
+        audio_slice.to_vec()
     };
 
     let next_state = extract_state_outputs(&mut outs, &meta.mimi_state_manifest)?;
-    Ok((pcm, next_state))
+    Ok((samples, next_state))
+}
+
+struct ChunkAudioSmoother {
+    fade_in_pending: bool,
+    fade_out_at_end: bool,
+    held_tail: Vec<f32>,
+}
+
+impl ChunkAudioSmoother {
+    fn new(fade_in_at_start: bool, fade_out_at_end: bool) -> Self {
+        Self {
+            fade_in_pending: fade_in_at_start,
+            fade_out_at_end,
+            held_tail: Vec::new(),
+        }
+    }
+
+    fn push_block(&mut self, samples: &[f32]) -> Vec<u8> {
+        if samples.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(self.held_tail.len() + samples.len());
+        if !self.held_tail.is_empty() {
+            out.append(&mut self.held_tail);
+        }
+
+        let mut cur = samples.to_vec();
+        if self.fade_in_pending {
+            apply_fade_in(&mut cur);
+            self.fade_in_pending = false;
+        }
+
+        if self.fade_out_at_end {
+            let hold = CHUNK_EDGE_FADE_SAMPLES.min(cur.len());
+            let split = cur.len() - hold;
+            out.extend_from_slice(&cur[..split]);
+            self.held_tail.extend_from_slice(&cur[split..]);
+        } else {
+            out.extend_from_slice(&cur);
+        }
+
+        f32_to_pcm16_le(&out)
+    }
+
+    fn finish(&mut self) -> Vec<u8> {
+        if self.held_tail.is_empty() {
+            return Vec::new();
+        }
+        if self.fade_out_at_end {
+            apply_fade_out(&mut self.held_tail);
+        }
+        let pcm = f32_to_pcm16_le(&self.held_tail);
+        self.held_tail.clear();
+        pcm
+    }
+}
+
+fn apply_fade_in(samples: &mut [f32]) {
+    let fade = CHUNK_EDGE_FADE_SAMPLES.min(samples.len());
+    for (i, s) in samples.iter_mut().take(fade).enumerate() {
+        let gain = (i + 1) as f32 / (fade + 1) as f32;
+        *s *= gain;
+    }
+}
+
+fn apply_fade_out(samples: &mut [f32]) {
+    let fade = CHUNK_EDGE_FADE_SAMPLES.min(samples.len());
+    let len = samples.len();
+    for i in 0..fade {
+        let gain = (i + 1) as f32 / (fade + 1) as f32;
+        samples[len - 1 - i] *= gain;
+    }
+}
+
+fn inter_chunk_pause_samples(prev_chunk_text: &str, speed: f32) -> usize {
+    let base_pause_ms = match prev_chunk_text.trim().chars().last() {
+        Some(',' | ';' | ':') => 50.0,
+        Some('.' | '!' | '?' | '…') => 120.0,
+        _ => 0.0,
+    };
+    if base_pause_ms <= 0.0 {
+        return 0;
+    }
+    let pause_ms = base_pause_ms / speed.clamp(0.5, 2.0);
+    ((pause_ms / 1000.0) * SAMPLE_RATE as f32) as usize
 }
 
 fn extract_state_outputs(
@@ -1714,5 +1839,48 @@ mod tests {
             loan_ids.iter().all(|&id| id >= 258),
             "unexpected byte-fallback token in {loan_ids:?} for {loan_sanitized:?}"
         );
+    }
+
+    #[test]
+    fn chunk_audio_smoother_fades_boundaries_and_computes_pause() {
+        let decode_i16 = |bytes: &[u8]| -> Vec<i16> {
+            bytes
+                .chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                .collect()
+        };
+
+        // Chunk 1 of 2: no fade-in, fade-out on actual final 120 samples
+        let mut s1 = ChunkAudioSmoother::new(false, true);
+        let block = vec![0.5f32; 500];
+        let mut pcm1 = s1.push_block(&block);
+        pcm1.extend_from_slice(&s1.push_block(&block));
+        pcm1.extend_from_slice(&s1.finish());
+        let samples1 = decode_i16(&pcm1);
+        assert_eq!(samples1.len(), 1000);
+        // Start of chunk 1 is untouched
+        assert_eq!(samples1[0], 16384);
+        // Internal boundary at index 500 is untouched
+        assert_eq!(samples1[499], 16384);
+        assert_eq!(samples1[500], 16384);
+        // End of chunk 1 fades smoothly toward 0
+        assert!(samples1[999].abs() < 200);
+        assert!(samples1[999] < samples1[990]);
+
+        // Chunk 2 of 2: fade-in on first 120 samples, no fade-out at end
+        let mut s2 = ChunkAudioSmoother::new(true, false);
+        let mut pcm2 = s2.push_block(&block);
+        pcm2.extend_from_slice(&s2.finish());
+        let samples2 = decode_i16(&pcm2);
+        assert_eq!(samples2.len(), 500);
+        assert!(samples2[0].abs() < 200);
+        assert!(samples2[0] < samples2[10]);
+        assert_eq!(samples2[499], 16384);
+
+        // Inter-chunk pause durations
+        assert_eq!(inter_chunk_pause_samples("werden können,", 1.0), 1200); // 50 ms @ 24 kHz
+        assert_eq!(inter_chunk_pause_samples("Ende.", 1.0), 2880); // 120 ms @ 24 kHz
+        assert_eq!(inter_chunk_pause_samples("Ende.", 2.0), 1440);
+        assert_eq!(inter_chunk_pause_samples("mitten im", 1.0), 0);
     }
 }

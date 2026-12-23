@@ -853,11 +853,16 @@ fn normalize_for_pocket_meta(
 }
 
 /// Sanitizes normalized text against a Pocket TTS `SentencePieceTokenizer` vocabulary so
-/// out-of-vocabulary characters (such as Spanish `Á/É/Í/Ó/Ú/Ñ`, `ü`, `-`, `'`) never trigger
-/// raw UTF-8 byte-fallback `<0x..>` tokens while preserving all native diacritics (`á`, `é`, `í`,
-/// `ó`, `ú`, `ñ`, `¿`) intact.
+/// out-of-vocabulary characters (such as Spanish `Á/É/Í/Ó/Ú/Ñ`, `ü`, `-`, `'`, or stray
+/// non-vocabulary symbols) never trigger raw UTF-8 byte-fallback `<0x..>` tokens while preserving
+/// all native diacritics (`á`, `é`, `í`, `ó`, `ú`, `ñ`, `¿`, `ä`, `ö`, `ü`, `ß`) intact.
 pub fn sanitize_for_pocket_tokenizer(text: &str, tokenizer: &SentencePieceTokenizer) -> String {
-    let composed = tts_normalizer::cleanup::compose_latin_nfc(text);
+    let no_invis: String = text
+        .chars()
+        .filter(|&ch| !tts_normalizer::cleanup::is_invisible_or_control(ch))
+        .collect();
+    let deconfusable = tts_normalizer::cleanup::normalize_unicode_confusables(&no_invis, true);
+    let composed = tts_normalizer::cleanup::compose_latin_nfc(&deconfusable);
     let mut out = String::with_capacity(composed.len());
 
     for ch in composed.chars() {
@@ -868,14 +873,14 @@ pub fn sanitize_for_pocket_tokenizer(text: &str, tokenizer: &SentencePieceTokeni
             if !lower.is_empty() && lower.chars().all(|lc| tokenizer.contains_char(lc)) {
                 out.push_str(&lower);
             } else {
-                push_oov_latin_fallback(&mut out, ch);
+                push_oov_latin_fallback(&mut out, ch, tokenizer);
             }
         } else if ch == '-' {
             out.push(' ');
         } else if ch == '\'' {
             // Omit apostrophes when absent from the tokenizer vocabulary to avoid <0x27> fallback.
         } else {
-            push_oov_latin_fallback(&mut out, ch);
+            push_oov_latin_fallback(&mut out, ch, tokenizer);
         }
     }
 
@@ -893,16 +898,147 @@ pub fn sanitize_for_pocket_tokenizer(text: &str, tokenizer: &SentencePieceTokeni
     collapsed
 }
 
-fn push_oov_latin_fallback(out: &mut String, ch: char) {
+fn push_ascii_or_lower_if_known(
+    out: &mut String,
+    upper: char,
+    lower: char,
+    tokenizer: &SentencePieceTokenizer,
+) {
+    if tokenizer.contains_char(upper) {
+        out.push(upper);
+    } else if tokenizer.contains_char(lower) {
+        out.push(lower);
+    }
+}
+
+fn push_str_if_known(out: &mut String, s: &str, tokenizer: &SentencePieceTokenizer) {
+    for c in s.chars() {
+        if tokenizer.contains_char(c) {
+            out.push(c);
+        } else if c.is_uppercase() {
+            for lc in c.to_lowercase() {
+                if tokenizer.contains_char(lc) {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+}
+
+fn push_oov_latin_fallback(out: &mut String, ch: char, tokenizer: &SentencePieceTokenizer) {
     match ch {
-        'ü' | 'Ü' => out.push('u'),
-        'ë' | 'Ë' => out.push('e'),
-        'ï' | 'Ï' => out.push('i'),
-        'ç' | 'Ç' => out.push('c'),
-        'œ' | 'Œ' => out.push_str("oe"),
-        'æ' | 'Æ' => out.push_str("ae"),
-        'ß' => out.push_str("ss"),
-        _ => out.push(ch),
+        'á' | 'à' | 'â' | 'ã' | 'å' | 'ä' | 'ā' | 'ă' | 'ą' => {
+            if tokenizer.contains_char('a') {
+                out.push('a');
+            }
+        }
+        'Á' | 'À' | 'Â' | 'Ã' | 'Å' | 'Ä' | 'Ā' | 'Ă' | 'Ą' => {
+            push_ascii_or_lower_if_known(out, 'A', 'a', tokenizer);
+        }
+        'é' | 'è' | 'ê' | 'ë' | 'ē' | 'ė' | 'ę' | 'ě' => {
+            if tokenizer.contains_char('e') {
+                out.push('e');
+            }
+        }
+        'É' | 'È' | 'Ê' | 'Ë' | 'Ē' | 'Ė' | 'Ę' | 'Ě' => {
+            push_ascii_or_lower_if_known(out, 'E', 'e', tokenizer);
+        }
+        'í' | 'ì' | 'î' | 'ï' | 'ī' | 'į' | 'ı' => {
+            if tokenizer.contains_char('i') {
+                out.push('i');
+            }
+        }
+        'Í' | 'Ì' | 'Î' | 'Ï' | 'Ī' | 'Į' | 'İ' => {
+            push_ascii_or_lower_if_known(out, 'I', 'i', tokenizer);
+        }
+        'ó' | 'ò' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ő' => {
+            if tokenizer.contains_char('o') {
+                out.push('o');
+            }
+        }
+        'Ó' | 'Ò' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'Ō' | 'Ő' => {
+            push_ascii_or_lower_if_known(out, 'O', 'o', tokenizer);
+        }
+        'ú' | 'ù' | 'û' | 'ü' | 'ū' | 'ů' | 'ű' => {
+            if tokenizer.contains_char('u') {
+                out.push('u');
+            }
+        }
+        'Ú' | 'Ù' | 'Û' | 'Ü' | 'Ū' | 'Ů' | 'Ű' => {
+            push_ascii_or_lower_if_known(out, 'U', 'u', tokenizer);
+        }
+        'ý' | 'ÿ' => {
+            if tokenizer.contains_char('y') {
+                out.push('y');
+            }
+        }
+        'Ý' | 'Ÿ' => push_ascii_or_lower_if_known(out, 'Y', 'y', tokenizer),
+        'ñ' | 'ń' | 'ň' => {
+            if tokenizer.contains_char('n') {
+                out.push('n');
+            }
+        }
+        'Ñ' | 'Ń' | 'Ň' => push_ascii_or_lower_if_known(out, 'N', 'n', tokenizer),
+        'ç' | 'ć' | 'č' => {
+            if tokenizer.contains_char('c') {
+                out.push('c');
+            }
+        }
+        'Ç' | 'Ć' | 'Č' => push_ascii_or_lower_if_known(out, 'C', 'c', tokenizer),
+        'š' | 'ś' | 'ş' | 'ș' => {
+            if tokenizer.contains_char('s') {
+                out.push('s');
+            }
+        }
+        'Š' | 'Ś' | 'Ş' | 'Ș' => push_ascii_or_lower_if_known(out, 'S', 's', tokenizer),
+        'ž' | 'ź' | 'ż' => {
+            if tokenizer.contains_char('z') {
+                out.push('z');
+            }
+        }
+        'Ž' | 'Ź' | 'Ż' => push_ascii_or_lower_if_known(out, 'Z', 'z', tokenizer),
+        'ł' | 'ľ' => {
+            if tokenizer.contains_char('l') {
+                out.push('l');
+            }
+        }
+        'Ł' | 'Ľ' => push_ascii_or_lower_if_known(out, 'L', 'l', tokenizer),
+        'ř' => {
+            if tokenizer.contains_char('r') {
+                out.push('r');
+            }
+        }
+        'Ř' => push_ascii_or_lower_if_known(out, 'R', 'r', tokenizer),
+        'ď' | 'đ' | 'ð' => {
+            if tokenizer.contains_char('d') {
+                out.push('d');
+            }
+        }
+        'Ď' | 'Đ' | 'Ð' => push_ascii_or_lower_if_known(out, 'D', 'd', tokenizer),
+        'ť' | 'ţ' | 'ț' => {
+            if tokenizer.contains_char('t') {
+                out.push('t');
+            }
+        }
+        'Ť' | 'Ţ' | 'Ț' => push_ascii_or_lower_if_known(out, 'T', 't', tokenizer),
+        'ğ' => {
+            if tokenizer.contains_char('g') {
+                out.push('g');
+            }
+        }
+        'Ğ' => push_ascii_or_lower_if_known(out, 'G', 'g', tokenizer),
+        'œ' => push_str_if_known(out, "oe", tokenizer),
+        'Œ' => push_str_if_known(out, "Oe", tokenizer),
+        'æ' => push_str_if_known(out, "ae", tokenizer),
+        'Æ' => push_str_if_known(out, "Ae", tokenizer),
+        'ß' | 'ẞ' => push_str_if_known(out, "ss", tokenizer),
+        'þ' => push_str_if_known(out, "th", tokenizer),
+        'Þ' => push_str_if_known(out, "Th", tokenizer),
+        '/' | '\\' | '|' | '_' | '–' | '—' | '•' | '·' | '~' | '+' | '=' | '→' | '←' | '↔' => {
+            out.push(' ');
+        }
+        // Drop any remaining OOV character so Pocket TTS never receives raw <0x..> byte-fallback tokens.
+        _ => {}
     }
 }
 
@@ -1477,5 +1613,106 @@ mod tests {
                 "word-split chunk exceeded 24 tokens: {c}"
             );
         }
+    }
+
+    fn build_german_like_tokenizer() -> SentencePieceTokenizer {
+        fn push_varint(out: &mut Vec<u8>, mut val: u64) {
+            loop {
+                let mut b = (val & 0x7f) as u8;
+                val >>= 7;
+                if val != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if val == 0 {
+                    break;
+                }
+            }
+        }
+
+        let mut model = Vec::new();
+        let mut add_piece = |piece: &str, score: f32, ptype: u32| {
+            let mut sub = Vec::new();
+            push_varint(&mut sub, (1 << 3) | 2);
+            push_varint(&mut sub, piece.len() as u64);
+            sub.extend_from_slice(piece.as_bytes());
+            push_varint(&mut sub, (2 << 3) | 5);
+            sub.extend_from_slice(&score.to_le_bytes());
+            push_varint(&mut sub, 3 << 3);
+            push_varint(&mut sub, ptype as u64);
+
+            push_varint(&mut model, (1 << 3) | 2);
+            push_varint(&mut model, sub.len() as u64);
+            model.extend_from_slice(&sub);
+        };
+
+        add_piece("<unk>", 0.0, 2);
+        add_piece("<s>", 0.0, 3);
+        for b in 0u8..=255 {
+            add_piece(&format!("<0x{b:02X}>"), 0.0, 6);
+        }
+        let vocab_chars = ",.0123456789?ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzÄÖÜäöüß▁";
+        for ch in vocab_chars.chars() {
+            let mut buf = [0u8; 4];
+            add_piece(ch.encode_utf8(&mut buf), -5.0, 1);
+        }
+        for piece in [
+            "▁Insight", "▁eins", "▁Der", "▁Kollaps", "▁des", "▁Lohn", "▁Arbeits", "▁Nexus",
+            "▁und", "▁die", "▁Deflation", "▁Historisch", "▁basierte", "▁Ökonomie", "▁auf",
+            "▁der", "▁Knappheit", "▁menschlicher", "▁Arbeitszeit",
+        ] {
+            add_piece(piece, -2.5, 1);
+        }
+
+        SentencePieceTokenizer::from_bytes(&model).unwrap()
+    }
+
+    #[test]
+    fn german_pocket_pipeline_eliminates_homoglyphs_variation_selectors_and_oov_byte_fallback() {
+        let tok = build_german_like_tokenizer();
+        let de_meta = PocketBundleMeta {
+            language: "german".to_string(),
+            sample_rate: 24000,
+            frame_rate: 12.5,
+            samples_per_frame: 1920,
+            latent_dim: 32,
+            conditioning_dim: 1024,
+            pad_with_spaces_for_short_inputs: false,
+            remove_semicolons: true,
+            model_recommended_frames_after_eos: None,
+            max_token_per_chunk: 50,
+            flow_lm_state_manifest: Vec::new(),
+            mimi_state_manifest: Vec::new(),
+        };
+
+        let obfuscated = "Insight 1: Der K\u{03BF}ll\u{0430}\u{0440}\u{0455} des Lohn-\u{0391}rbeit\u{0455}-\u{039D}\u{0435}\u{0445}us und d\u{0456}\u{0435} Deflation \u{0397}ist\u{03BF}risch basierte d\u{0456}\u{0435} Ök\u{043E}n\u{03BF}mie auf d\u{0435}r \u{039A}napph\u{0435}\u{0456}t menschlich\u{0435}r \u{0410}rbeit\u{0455}z\u{0435}\u{0456}t.\u{FE07}";
+        let (raw_prepared, _) = prepare_text_prompt_for_lang(obfuscated, &de_meta, "deu");
+        let prepared = sanitize_for_pocket_tokenizer(&raw_prepared, &tok);
+        assert_eq!(
+            prepared,
+            "Insight eins, Der Kollaps des Lohn Arbeits Nexus und die Deflation Historisch basierte die Ökonomie auf der Knappheit menschlicher Arbeitszeit."
+        );
+
+        let chunks = split_pocket_chunks(&prepared, &tok, de_meta.max_token_per_chunk.min(36));
+        assert!(!chunks.is_empty());
+        for chunk in &chunks {
+            let (p, _) = finalize_pocket_chunk_prompt(chunk, &de_meta);
+            let final_prompt = sanitize_for_pocket_tokenizer(&p, &tok);
+            let ids = tok.encode(&final_prompt);
+            assert!(
+                ids.iter().all(|&id| id >= 258),
+                "unexpected byte-fallback token in {ids:?} for {final_prompt:?}"
+            );
+        }
+
+        // OOV loanwords and stray symbols must also never produce byte-fallback tokens
+        let (loan_p, _) = prepare_text_prompt_for_lang("Café, façade, São Paulo ★ ™ Ж", &de_meta, "deu");
+        let loan_sanitized = sanitize_for_pocket_tokenizer(&loan_p, &tok);
+        assert_eq!(loan_sanitized, "Cafe, facade, Sao Paulo.");
+        let loan_ids = tok.encode(&loan_sanitized);
+        assert!(
+            loan_ids.iter().all(|&id| id >= 258),
+            "unexpected byte-fallback token in {loan_ids:?} for {loan_sanitized:?}"
+        );
     }
 }

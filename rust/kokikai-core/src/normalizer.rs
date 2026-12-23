@@ -21,12 +21,15 @@ pub struct TextChunk {
 
 /// Normalize raw TTS input text for clean phonemization in German, English, and other languages.
 pub fn normalize_text(raw: &str, iso3_lang: &str) -> String {
-    let composed = tts_normalizer::cleanup::compose_latin_nfc(raw);
-    let spaced = tts_normalizer::cleanup::normalize_unicode_spaces(&composed);
-    let cleaned: String = spaced
+    let spaced = tts_normalizer::cleanup::normalize_unicode_spaces(raw);
+    let no_invis: String = spaced
         .chars()
         .filter(|&ch| !tts_normalizer::cleanup::is_invisible_or_control(ch))
         .collect();
+    let prefer_latin = !matches!(iso3_lang, "hin" | "jpn" | "zho");
+    let deconfusable =
+        tts_normalizer::cleanup::normalize_unicode_confusables(&no_invis, prefer_latin);
+    let cleaned = tts_normalizer::cleanup::compose_latin_nfc(&deconfusable);
     let mut s = cleaned
         .replace(['\u{201E}', '\u{201C}', '\u{201D}', '«', '»'], "\"")
         .replace(['\u{2018}', '\u{2019}'], "'")
@@ -431,5 +434,24 @@ mod tests {
         assert!(!out.contains('\u{202F}'));
         assert!(!out.contains('\u{00AD}'));
         assert!(!out.contains('\u{200B}'));
+    }
+
+    #[test]
+    fn kokoro_folds_homoglyphs_and_variation_selectors_in_german_and_preserves_cjk() {
+        let obfuscated = "Insight 1: Der K\u{03BF}ll\u{0430}\u{0440}\u{0455} des Lohn-\u{0391}rbeit\u{0455}-\u{039D}\u{0435}\u{0445}us und d\u{0456}\u{0435} Deflation \u{0397}ist\u{03BF}risch basierte d\u{0456}\u{0435} Ök\u{043E}n\u{03BF}mie auf d\u{0435}r \u{039A}napph\u{0435}\u{0456}t menschlich\u{0435}r \u{0410}rbeit\u{0455}z\u{0435}\u{0456}t.\u{FE07}";
+        let out = normalize_text(obfuscated, "deu");
+        assert_eq!(
+            out,
+            "Insight 1: Der Kollaps des Lohn-Arbeits-Nexus und die Deflation Historisch basierte die Ökonomie auf der Knappheit menschlicher Arbeitszeit."
+        );
+        assert!(!out.contains('\u{FE07}'));
+
+        // Non-Latin Kokoro languages preserve native scripts & CJK punctuation while folding fullwidth ASCII
+        let ja = "Ｔｅｓｔ １２！日本語テスト？";
+        assert_eq!(normalize_text(ja, "jpn"), "Test 12！日本語テスト？");
+        let zh = "ＡＢＣ，你好！";
+        assert_eq!(normalize_text(zh, "zho"), "ABC，你好！");
+        let hi = "नमस्ते 𝐈𝐧𝐝𝐢𝐚।";
+        assert_eq!(normalize_text(hi, "hin"), "नमस्ते India।");
     }
 }

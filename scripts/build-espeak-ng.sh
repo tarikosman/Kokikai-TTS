@@ -28,7 +28,7 @@ if [[ ! -d "${ESPEAK_SRC}/.git" ]]; then
 fi
 
 echo "==> Building espeak-ng on host to compile espeak-ng-data..."
-cmake -S "${ESPEAK_SRC}" -B "${ESPEAK_HOST_BUILD}" -G Ninja \
+cmake -Wno-deprecated -S "${ESPEAK_SRC}" -B "${ESPEAK_HOST_BUILD}" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_SHARED_LIBS=OFF \
     -DUSE_ASYNC=OFF \
@@ -37,8 +37,7 @@ cmake -S "${ESPEAK_SRC}" -B "${ESPEAK_HOST_BUILD}" -G Ninja \
     -DUSE_LIBPCAUDIO=OFF \
     -DUSE_KLATT=OFF \
     -DUSE_SPEECHPLAYER=OFF \
-    -DEXTRA_cmn=ON \
-    -DCOMPILE_DATA=ON
+    -DEXTRA_cmn=ON
 cmake --build "${ESPEAK_HOST_BUILD}" --parallel
 
 DATA_SRC="${ESPEAK_HOST_BUILD}/espeak-ng-data"
@@ -54,7 +53,7 @@ cp -R "${DATA_SRC}/." "${ASSETS_DATA_DIR}/"
 (cd "${ASSETS_DATA_DIR}" && find . -type f | sed 's|^\./||' | sort > manifest.txt)
 
 echo "==> Cross-compiling libespeak-ng.so for arm64-v8a (16KB page aligned)..."
-cmake -S "${ESPEAK_SRC}" -B "${ESPEAK_ANDROID_BUILD}" -G Ninja \
+cmake -Wno-deprecated -S "${ESPEAK_SRC}" -B "${ESPEAK_ANDROID_BUILD}" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="${NDK_DIR}/build/cmake/android.toolchain.cmake" \
     -DANDROID_ABI=arm64-v8a \
     -DANDROID_PLATFORM=android-29 \
@@ -66,7 +65,6 @@ cmake -S "${ESPEAK_SRC}" -B "${ESPEAK_ANDROID_BUILD}" -G Ninja \
     -DUSE_LIBPCAUDIO=OFF \
     -DUSE_KLATT=OFF \
     -DUSE_SPEECHPLAYER=OFF \
-    -DCOMPILE_DATA=OFF \
     -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384"
 cmake --build "${ESPEAK_ANDROID_BUILD}" --target espeak-ng --parallel
 

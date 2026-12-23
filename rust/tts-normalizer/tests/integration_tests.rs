@@ -613,3 +613,95 @@ fn spanish_failing_sentence_preserves_nfc_diacritics_and_tilde_n() {
     assert!(out_nfd.contains("años"));
     assert!(!out_nfd.contains("anos"));
 }
+
+#[test]
+fn ai_watermark_homoglyphs_and_variation_selectors_in_german_sentence() {
+    let norm = Normalizer::default();
+    let obfuscated = "Insight 1: Der K\u{03BF}ll\u{0430}\u{0440}\u{0455} des Lohn-\u{0391}rbeit\u{0455}-\u{039D}\u{0435}\u{0445}us und d\u{0456}\u{0435} Deflation \u{0397}ist\u{03BF}risch basierte d\u{0456}\u{0435} Ök\u{043E}n\u{03BF}mie auf d\u{0435}r \u{039A}napph\u{0435}\u{0456}t menschlich\u{0435}r \u{0410}rbeit\u{0455}z\u{0435}\u{0456}t.\u{FE07}";
+    let expected = "Insight eins: Der Kollaps des Lohn-Arbeits-Nexus und die Deflation Historisch basierte die Ökonomie auf der Knappheit menschlicher Arbeitszeit.";
+
+    let out = norm.normalize(obfuscated, Language::De);
+    assert_eq!(out, expected);
+    assert_zero_digits(obfuscated, &out, Language::De);
+    assert!(!out.contains('\u{FE07}'));
+    assert!(
+        !out.chars().any(|c| ('\u{0370}'..='\u{052F}').contains(&c)),
+        "Cyrillic/Greek char leaked: {out}"
+    );
+    assert_eq!(norm.normalize(&out, Language::De), out);
+}
+
+#[test]
+fn homoglyphs_math_alphanumerics_ligatures_and_scientific_symbols_no_false_positives() {
+    let norm = Normalizer::default();
+
+    // Pure-homoglyph words in Latin context, mixed Greek+Cyrillic, and soft homoglyphs inside Latin words
+    assert_eq!(norm.normalize("es ist \u{0455}\u{043E} gut", Language::De), "es ist so gut");
+    assert_eq!(norm.normalize("\u{0395}-Mail", Language::De), "I-Meil");
+    assert_eq!(norm.normalize("\u{0421}\u{041E}2", Language::De), "CO zwei");
+    assert_eq!(norm.normalize("\u{0435}\u{0455}", Language::De), "es");
+    assert_eq!(norm.normalize("\u{03B9}\u{0455}", Language::En), "is");
+    assert_eq!(
+        norm.normalize("\u{03BA}napph\u{0435}\u{0456}t \u{03C1}r\u{03BF}bl\u{0435}m \u{03C5}nd", Language::De),
+        "knappheit problem und"
+    );
+
+    // Invisible watermark chars inside words (Variation Selectors, ZWSP, Tags)
+    assert_eq!(
+        norm.normalize("K\u{FE07}\u{03BF}ll\u{200B}\u{0430}\u{0440}\u{0455} Arb\u{E0100}eit Test\u{E0061}wort", Language::De),
+        "Kollaps Arbeit Testwort"
+    );
+
+    // Invisible Hangul/Braille/Khmer fillers and rare line-break control chars
+    assert_eq!(
+        norm.normalize(
+            "A\u{115F}\u{1160}B\u{17B4}\u{17B5}C\u{2800}D\u{3164}E\u{FFA0}F",
+            Language::De
+        ),
+        "ABCDEF"
+    );
+    assert_eq!(
+        norm.normalize("Zeile1\u{0085}Zeile2\u{000B}Zeile3\u{000C}Zeile4", Language::De),
+        "Zeile eins\nZeile zwei\nZeile drei\nZeile vier"
+    );
+
+    // Punctuation & dash homoglyphs (Greek question mark, Armenian hyphen/full stop, slashes, quotes, fullwidth)
+    assert_eq!(
+        norm.normalize(
+            "Lohn\u{058A}Ar\u{1806}beit\u{037E} Text\u{2E3A}Ende\u{2024} Test\u{01C3} Wert\u{FE56} 3\u{2044}4",
+            Language::De
+        ),
+        "Lohn-Arbeit; Text, Ende. Test! Wert? drei Viertel"
+    );
+    assert_eq!(
+        norm.normalize(
+            "\u{2039}Hallo\u{203A} \u{201F}Welt\u{FF02} It\u{02B9}s ok\u{FF01}",
+            Language::En
+        ),
+        "Hallo Welt It's ok!"
+    );
+    assert_eq!(
+        norm.normalize("Eins\u{0589} zwei\u{FE50} drei\u{FF1F}", Language::De),
+        "Eins: zwei, drei?"
+    );
+
+    // Mathematical Bold/Italic, Fullwidth alphanumerics, and PDF ligatures
+    assert_eq!(
+        norm.normalize("\u{1D408}\u{1D427}\u{1D42C}\u{1D422}\u{1D420}\u{1D421}\u{1D42D} \u{1D7CF}: \u{2212}\u{1D7D7}\u{1D7D1} %", Language::De),
+        "Insight eins: minus dreiundneunzig Prozent"
+    );
+    assert_eq!(norm.normalize("ＡＢＣ １２", Language::De), "ABC zwölf");
+    assert_eq!(norm.normalize("De\u{FB02}ation", Language::De), "Deflation");
+    assert_eq!(norm.normalize("o\u{FB03}cial", Language::En), "official");
+
+    // Zero false positives on genuine Russian, genuine Greek, and scientific/unit symbols
+    assert_eq!(norm.normalize("Привет, со мной, как дела", Language::De), "Привет, со мной, как дела");
+    assert_eq!(norm.normalize("Καλημέρα κόσμε", Language::De), "Καλημέρα κόσμε");
+    assert_eq!(norm.normalize("5 µs", Language::De), "fünf Mikrosekunden");
+    assert_eq!(norm.normalize("5 μs", Language::De), "fünf μs");
+    assert_eq!(norm.normalize("10 Ω", Language::De), "zehn Ω");
+    assert_eq!(norm.normalize("α-Strahlung", Language::De), "α-Strahlung");
+    assert_eq!(norm.normalize("Frequenz ν", Language::De), "Frequenz ν");
+    assert_eq!(norm.normalize("Dichte ρ", Language::De), "Dichte ρ");
+    assert_eq!(norm.normalize("π", Language::De), "π");
+}

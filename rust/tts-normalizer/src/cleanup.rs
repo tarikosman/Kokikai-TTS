@@ -28,9 +28,17 @@ pub fn is_unicode_horizontal_space(ch: char) -> bool {
     )
 }
 
-/// Normalizes line endings (`\r\n` / `\r` -> `\n`) and Unicode horizontal spaces to ASCII `' '`.
+/// Normalizes line endings (`\r\n` / `\r` / `\u{2028}` / `\u{2029}` / `\u{0085}` / `\u{000B}` / `\u{000C}` -> `\n`)
+/// and Unicode horizontal spaces to ASCII `' '`.
 pub fn normalize_unicode_spaces(input: &str) -> String {
-    if !input.contains('\r') && !input.chars().any(is_unicode_horizontal_space) {
+    if !input.contains('\r')
+        && !input.contains('\u{2028}')
+        && !input.contains('\u{2029}')
+        && !input.contains('\u{0085}')
+        && !input.contains('\u{000B}')
+        && !input.contains('\u{000C}')
+        && !input.chars().any(is_unicode_horizontal_space)
+    {
         return input.to_string();
     }
     let mut out = String::with_capacity(input.len());
@@ -40,6 +48,8 @@ pub fn normalize_unicode_spaces(input: &str) -> String {
             if chars.peek() == Some(&'\n') {
                 chars.next();
             }
+            out.push('\n');
+        } else if matches!(ch, '\u{2028}' | '\u{2029}' | '\u{0085}' | '\u{000B}' | '\u{000C}') {
             out.push('\n');
         } else if is_unicode_horizontal_space(ch) {
             out.push(' ');
@@ -168,9 +178,8 @@ pub fn pre_clean(raw: &str, emoji_strategy: EmojiStrategy) -> String {
         return String::new();
     }
 
-    // 1. Compose decomposed Latin characters (NFD -> NFC) and normalize line endings / special spaces.
-    let composed = compose_latin_nfc(raw);
-    let mut s = normalize_unicode_spaces(&composed);
+    // 1. Normalize line endings / special spaces.
+    let mut s = normalize_unicode_spaces(raw);
 
     // 2. Strip keycap emoji sequences BEFORE stripping FE0F/emojis so `1️⃣` leaves no stray `1`.
     if emoji_strategy == EmojiStrategy::Remove && s.contains('\u{20E3}') {
@@ -189,13 +198,17 @@ pub fn pre_clean(raw: &str, emoji_strategy: EmojiStrategy) -> String {
         }
         match ch {
             // Normalize typographic single quotes/apostrophes to ASCII `'`.
-            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{02BC}' | '\u{2032}' => filtered.push('\''),
-            // Strip double quotation marks cleanly.
-            '"' | '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{00AB}' | '\u{00BB}' => {}
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{02B9}' | '\u{02BB}'
+            | '\u{02BC}' | '\u{055A}' | '\u{2032}' | '\u{A78C}' | '\u{FF07}' => filtered.push('\''),
+            // Strip double and angle quotation marks cleanly.
+            '"' | '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' | '\u{00AB}' | '\u{00BB}'
+            | '\u{2039}' | '\u{203A}' | '\u{02BA}' | '\u{02EE}' | '\u{FF02}' => {}
             // Normalize Unicode hyphen variants directly to ASCII `-`.
-            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{FE63}' | '\u{FF0D}' => filtered.push('-'),
-            // Normalize horizontal bar and small em-dash to em-dash.
-            '\u{2015}' | '\u{FE58}' => filtered.push('\u{2014}'),
+            '\u{058A}' | '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{FE63}' | '\u{FF0D}' => {
+                filtered.push('-')
+            }
+            // Normalize horizontal bar, small/two/three em-dashes to em-dash.
+            '\u{2015}' | '\u{2E3A}' | '\u{2E3B}' | '\u{FE58}' => filtered.push('\u{2014}'),
             // Decorative bullet characters (incl. hyphen bullet U+2043) anywhere.
             '\u{2022}' | '\u{2043}' | '\u{25AA}' | '\u{25B8}' | '\u{25CF}' | '\u{25CB}' => {
                 filtered.push(' ');
@@ -204,8 +217,14 @@ pub fn pre_clean(raw: &str, emoji_strategy: EmojiStrategy) -> String {
         }
     }
 
-    // 4. Strip Markdown syntax (`[text](url)`, headings, bullets, inline wrappers).
-    let mut md_cleaned = RE_MD_LINK.replace_all(&filtered, "$1").into_owned();
+    // 4. Fold Unicode confusables/homoglyphs (math alphanumerics, ligatures, Cyrillic/Greek lookalikes).
+    let deconfusable = normalize_unicode_confusables(&filtered, true);
+
+    // 5. Compose decomposed Latin characters (NFD -> NFC).
+    let nfc = compose_latin_nfc(&deconfusable);
+
+    // 6. Strip Markdown syntax (`[text](url)`, headings, bullets, inline wrappers).
+    let mut md_cleaned = RE_MD_LINK.replace_all(&nfc, "$1").into_owned();
     md_cleaned = RE_MD_HEADING.replace_all(&md_cleaned, "").into_owned();
     md_cleaned = RE_MD_BULLET.replace_all(&md_cleaned, "").into_owned();
     md_cleaned = md_cleaned
@@ -217,7 +236,7 @@ pub fn pre_clean(raw: &str, emoji_strategy: EmojiStrategy) -> String {
     // Strip standalone markdown `*` emphasis while preserving standalone mathematical `3 * 4` if needed.
     md_cleaned = strip_markdown_emphasis_stars(&md_cleaned);
 
-    // 5. Context-sensitive dash handling (`—`, `–`, spaced ` - `).
+    // 7. Context-sensitive dash handling (`—`, `–`, spaced ` - `).
     normalize_dashes_contextually(&md_cleaned)
 }
 
@@ -445,11 +464,23 @@ pub fn is_invisible_or_control(ch: char) -> bool {
         '\u{00AD}'
             | '\u{034F}'
             | '\u{061C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'
+            | '\u{17B5}'
+            | '\u{1806}'
             | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFC}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
     ) {
         return true;
     }
@@ -457,6 +488,345 @@ pub fn is_invisible_or_control(ch: char) -> bool {
         return true;
     }
     false
+}
+
+/// Folds Unicode confusables and homoglyphs (Mathematical Alphanumerics, Letterlike symbols,
+/// Fullwidth ASCII alphanumerics, typographic Latin ligatures, and context-aware
+/// Cyrillic/Greek/Armenian Latin lookalikes) into canonical Latin/ASCII characters.
+pub fn normalize_unicode_confusables(input: &str, prefer_latin: bool) -> String {
+    if input.is_ascii() {
+        return input.to_string();
+    }
+
+    // Pass 1: Unconditional compatibility folding.
+    let mut pass1 = String::with_capacity(input.len());
+    let mut has_other_script = false;
+
+    for ch in input.chars() {
+        if let Some(folded) = fold_unconditional_confusable(ch) {
+            pass1.push_str(folded);
+        } else if let Some(punct) = fold_punctuation_confusable(ch, prefer_latin) {
+            pass1.push(punct);
+        } else if let Some(math_ascii) = fold_math_alphanumeric_or_fullwidth(ch) {
+            pass1.push(math_ascii);
+        } else {
+            if is_cyrillic_letter(ch) || is_greek_letter(ch) || is_armenian_letter(ch) {
+                has_other_script = true;
+            }
+            pass1.push(ch);
+        }
+    }
+
+    if !has_other_script {
+        return pass1;
+    }
+
+    // Pass 2: Context-aware Cyrillic/Greek/Armenian homoglyph folding.
+    let mut total_latin = 0usize;
+    let mut total_non_homoglyph_other = 0usize;
+    for ch in pass1.chars() {
+        if is_latin_letter(ch) {
+            total_latin += 1;
+        } else if (is_cyrillic_letter(ch) || is_greek_letter(ch) || is_armenian_letter(ch))
+            && strict_latin_homoglyph(ch).is_none()
+        {
+            total_non_homoglyph_other += 1;
+        }
+    }
+
+    let allow_pure_homoglyph_words =
+        total_latin > total_non_homoglyph_other || (prefer_latin && total_non_homoglyph_other == 0);
+
+    let mut out = String::with_capacity(pass1.len());
+    let mut word_buf = String::new();
+
+    for ch in pass1.chars() {
+        if is_word_char_for_confusables(ch) {
+            word_buf.push(ch);
+        } else {
+            if !word_buf.is_empty() {
+                fold_confusable_word(&word_buf, allow_pure_homoglyph_words, &mut out);
+                word_buf.clear();
+            }
+            out.push(ch);
+        }
+    }
+    if !word_buf.is_empty() {
+        fold_confusable_word(&word_buf, allow_pure_homoglyph_words, &mut out);
+    }
+
+    out
+}
+
+fn is_word_char_for_confusables(ch: char) -> bool {
+    ch.is_alphabetic() || ('\u{0300}'..='\u{036F}').contains(&ch)
+}
+
+fn fold_confusable_word(word: &str, allow_pure_homoglyph_words: bool, out: &mut String) {
+    let mut has_latin = false;
+    let mut has_cyrillic = false;
+    let mut has_greek = false;
+    let mut has_armenian = false;
+    let mut has_strict = false;
+    let mut all_alpha_strict = true;
+    let mut has_alpha = false;
+
+    for ch in word.chars() {
+        if is_latin_letter(ch) {
+            has_latin = true;
+        } else if is_cyrillic_letter(ch) {
+            has_cyrillic = true;
+        } else if is_greek_letter(ch) {
+            has_greek = true;
+        } else if is_armenian_letter(ch) {
+            has_armenian = true;
+        }
+        if ch.is_alphabetic() {
+            has_alpha = true;
+            if strict_latin_homoglyph(ch).is_some() {
+                has_strict = true;
+            } else {
+                all_alpha_strict = false;
+            }
+        }
+    }
+
+    let script_mix = (has_cyrillic as u8 + has_greek as u8 + has_armenian as u8) >= 2;
+    let all_strict = has_alpha && has_strict && all_alpha_strict;
+
+    if has_latin || script_mix {
+        for ch in word.chars() {
+            let mapped = strict_latin_homoglyph(ch)
+                .or_else(|| soft_latin_homoglyph(ch))
+                .unwrap_or(ch);
+            out.push(mapped);
+        }
+    } else if all_strict && allow_pure_homoglyph_words {
+        for ch in word.chars() {
+            out.push(strict_latin_homoglyph(ch).unwrap_or(ch));
+        }
+    } else {
+        out.push_str(word);
+    }
+}
+
+fn fold_unconditional_confusable(ch: char) -> Option<&'static str> {
+    match ch {
+        '\u{FB00}' => Some("ff"),
+        '\u{FB01}' => Some("fi"),
+        '\u{FB02}' => Some("fl"),
+        '\u{FB03}' => Some("ffi"),
+        '\u{FB04}' => Some("ffl"),
+        '\u{FB05}' | '\u{FB06}' => Some("st"),
+        '\u{0132}' => Some("IJ"),
+        '\u{0133}' => Some("ij"),
+        '\u{017F}' => Some("s"),
+        '\u{0261}' => Some("g"),
+        _ => None,
+    }
+}
+
+fn fold_punctuation_confusable(ch: char, prefer_latin: bool) -> Option<char> {
+    let mapped = match ch {
+        // Hyphens & dashes
+        '\u{058A}' => '-',
+        '\u{2E3A}' | '\u{2E3B}' => '\u{2014}',
+        // Semicolon, colon, period, comma, exclamation, question
+        '\u{037E}' | '\u{FE54}' => ';',
+        '\u{0589}' | '\u{2236}' | '\u{A789}' | '\u{FE55}' => ':',
+        '\u{2024}' | '\u{FE52}' => '.',
+        '\u{FE50}' => ',',
+        '\u{01C3}' | '\u{FE57}' => '!',
+        '\u{FE56}' => '?',
+        // Slashes
+        '\u{2044}' | '\u{2215}' | '\u{29F8}' => '/',
+        // Apostrophe / single quote variants
+        '\u{201B}' | '\u{02B9}' | '\u{02BB}' | '\u{055A}' | '\u{A78C}' | '\u{FF07}' => '\'',
+        // Double / angle quote variants (stripped later by pre_clean or Kokoro quote handling)
+        '\u{201F}' | '\u{2039}' | '\u{203A}' | '\u{02BA}' | '\u{02EE}' | '\u{FF02}' => '"',
+        _ => {
+            if prefer_latin {
+                return match ch {
+                    '\u{FF01}' => Some('!'),
+                    '\u{FF0C}' => Some(','),
+                    '\u{FF0E}' => Some('.'),
+                    '\u{FF1A}' => Some(':'),
+                    '\u{FF1B}' => Some(';'),
+                    '\u{FF1F}' => Some('?'),
+                    '\u{FF08}' => Some('('),
+                    '\u{FF09}' => Some(')'),
+                    _ => None,
+                };
+            }
+            return None;
+        }
+    };
+    Some(mapped)
+}
+
+fn fold_math_alphanumeric_or_fullwidth(ch: char) -> Option<char> {
+    let cp = ch as u32;
+    if (0x1D400..=0x1D6A3).contains(&cp) && ch.is_alphabetic() {
+        let off = (cp - 0x1D400) % 52;
+        let asc = if off < 26 {
+            b'A' + off as u8
+        } else {
+            b'a' + (off - 26) as u8
+        };
+        return Some(asc as char);
+    }
+    if (0x1D7CE..=0x1D7FF).contains(&cp) {
+        let asc = b'0' + ((cp - 0x1D7CE) % 10) as u8;
+        return Some(asc as char);
+    }
+    if (0xFF10..=0xFF19).contains(&cp) {
+        return Some((b'0' + (cp - 0xFF10) as u8) as char);
+    }
+    if (0xFF21..=0xFF3A).contains(&cp) {
+        return Some((b'A' + (cp - 0xFF21) as u8) as char);
+    }
+    if (0xFF41..=0xFF5A).contains(&cp) {
+        return Some((b'a' + (cp - 0xFF41) as u8) as char);
+    }
+    match ch {
+        '\u{2102}' | '\u{212D}' => Some('C'),
+        '\u{210A}' => Some('g'),
+        '\u{210B}' | '\u{210C}' | '\u{210D}' => Some('H'),
+        '\u{210E}' => Some('h'),
+        '\u{2110}' | '\u{2111}' => Some('I'),
+        '\u{2112}' => Some('L'),
+        '\u{2113}' => Some('l'),
+        '\u{2115}' => Some('N'),
+        '\u{2119}' => Some('P'),
+        '\u{211A}' => Some('Q'),
+        '\u{211B}' | '\u{211C}' | '\u{211D}' => Some('R'),
+        '\u{2124}' | '\u{2128}' => Some('Z'),
+        '\u{212A}' => Some('K'),
+        '\u{212B}' => Some('Å'),
+        '\u{212C}' => Some('B'),
+        '\u{212F}' | '\u{2147}' => Some('e'),
+        '\u{2130}' => Some('E'),
+        '\u{2131}' => Some('F'),
+        '\u{2133}' => Some('M'),
+        '\u{2134}' => Some('o'),
+        '\u{2145}' => Some('D'),
+        '\u{2146}' => Some('d'),
+        '\u{2148}' => Some('i'),
+        '\u{2149}' => Some('j'),
+        _ => None,
+    }
+}
+
+fn is_latin_letter(ch: char) -> bool {
+    ch.is_ascii_alphabetic()
+        || matches!(
+            ch,
+            '\u{00C0}'..='\u{00D6}'
+                | '\u{00D8}'..='\u{00F6}'
+                | '\u{00F8}'..='\u{024F}'
+                | '\u{1E00}'..='\u{1EFF}'
+        )
+}
+
+fn is_cyrillic_letter(ch: char) -> bool {
+    ch.is_alphabetic() && matches!(ch, '\u{0400}'..='\u{052F}')
+}
+
+fn is_greek_letter(ch: char) -> bool {
+    ch.is_alphabetic() && matches!(ch, '\u{0370}'..='\u{03FF}' | '\u{1F00}'..='\u{1FFF}')
+}
+
+fn is_armenian_letter(ch: char) -> bool {
+    ch.is_alphabetic() && matches!(ch, '\u{0530}'..='\u{058F}')
+}
+
+fn strict_latin_homoglyph(ch: char) -> Option<char> {
+    match ch {
+        // Cyrillic uppercase
+        '\u{0410}' => Some('A'),
+        '\u{0412}' => Some('B'),
+        '\u{0421}' => Some('C'),
+        '\u{0415}' => Some('E'),
+        '\u{0401}' => Some('Ë'),
+        '\u{041D}' => Some('H'),
+        '\u{0406}' | '\u{04C0}' => Some('I'),
+        '\u{0407}' => Some('Ï'),
+        '\u{0408}' => Some('J'),
+        '\u{041A}' => Some('K'),
+        '\u{041C}' => Some('M'),
+        '\u{041E}' => Some('O'),
+        '\u{0420}' => Some('P'),
+        '\u{051A}' => Some('Q'),
+        '\u{0405}' => Some('S'),
+        '\u{0422}' => Some('T'),
+        '\u{051C}' => Some('W'),
+        '\u{0425}' => Some('X'),
+        '\u{04AE}' => Some('Y'),
+        '\u{04D2}' => Some('Ä'),
+        '\u{04E6}' => Some('Ö'),
+        // Cyrillic lowercase
+        '\u{0430}' => Some('a'),
+        '\u{0441}' => Some('c'),
+        '\u{0501}' => Some('d'),
+        '\u{0435}' => Some('e'),
+        '\u{0451}' => Some('ë'),
+        '\u{04BB}' => Some('h'),
+        '\u{0456}' => Some('i'),
+        '\u{0457}' => Some('ï'),
+        '\u{0458}' => Some('j'),
+        '\u{04CF}' => Some('l'),
+        '\u{043E}' => Some('o'),
+        '\u{0440}' => Some('p'),
+        '\u{051B}' => Some('q'),
+        '\u{0455}' => Some('s'),
+        '\u{0475}' => Some('v'),
+        '\u{051D}' => Some('w'),
+        '\u{0445}' => Some('x'),
+        '\u{0443}' | '\u{04AF}' => Some('y'),
+        '\u{04D3}' => Some('ä'),
+        '\u{04E7}' => Some('ö'),
+        '\u{04D5}' => Some('æ'),
+        // Greek uppercase
+        '\u{0391}' => Some('A'),
+        '\u{0392}' => Some('B'),
+        '\u{03F9}' => Some('C'),
+        '\u{0395}' => Some('E'),
+        '\u{0396}' => Some('Z'),
+        '\u{0397}' => Some('H'),
+        '\u{0399}' => Some('I'),
+        '\u{03AA}' => Some('Ï'),
+        '\u{037F}' => Some('J'),
+        '\u{039A}' => Some('K'),
+        '\u{039C}' => Some('M'),
+        '\u{039D}' => Some('N'),
+        '\u{039F}' => Some('O'),
+        '\u{03A1}' => Some('P'),
+        '\u{03A4}' => Some('T'),
+        '\u{03A5}' => Some('Y'),
+        '\u{03AB}' => Some('Ÿ'),
+        '\u{03A7}' => Some('X'),
+        // Greek lowercase (strict visual twins only)
+        '\u{03BF}' => Some('o'),
+        '\u{03F2}' => Some('c'),
+        '\u{03F3}' => Some('j'),
+        // Armenian strict visual twins
+        '\u{0555}' => Some('O'),
+        '\u{0585}' => Some('o'),
+        '\u{054F}' => Some('S'),
+        _ => None,
+    }
+}
+
+fn soft_latin_homoglyph(ch: char) -> Option<char> {
+    match ch {
+        '\u{03B9}' => Some('i'), // Greek iota
+        '\u{03BA}' => Some('k'), // Greek kappa
+        '\u{03BD}' => Some('v'), // Greek nu
+        '\u{03C1}' => Some('p'), // Greek rho
+        '\u{03C5}' => Some('u'), // Greek upsilon
+        '\u{043A}' => Some('k'), // Cyrillic small ka
+        _ => None,
+    }
 }
 
 fn is_emoji_char(ch: char) -> bool {
@@ -477,7 +847,6 @@ fn is_emoji_char(ch: char) -> bool {
             | 0x2300..=0x23FF
             | 0x2B00..=0x2BFF
             | 0x2934..=0x2935
-            | 0xFE00..=0xFE0F
             | 0x20E3
             | 0x3030
             | 0x303D

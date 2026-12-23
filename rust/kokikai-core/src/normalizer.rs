@@ -30,7 +30,19 @@ pub fn normalize_text(raw: &str, iso3_lang: &str) -> String {
     let deconfusable =
         tts_normalizer::cleanup::normalize_unicode_confusables(&no_invis, prefer_latin);
     let cleaned = tts_normalizer::cleanup::compose_latin_nfc(&deconfusable);
-    let mut s = cleaned
+    let lang_handler =
+        tts_normalizer::Language::from_code(iso3_lang).map(tts_normalizer::builtin_language);
+    let cased = tts_normalizer::cleanup::lowercase_all_caps_lines(&cleaned, |tok| {
+        matches!(
+            tok,
+            "USD" | "EUR" | "GBP" | "CHF" | "MXN" | "JPY" | "CAD" | "AUD" | "BRL"
+                | "CPU" | "GPU" | "TPU" | "USB" | "URL" | "USA" | "IBM" | "AMD"
+                | "API" | "CLI" | "SDK" | "SLA" | "SSO" | "MFA" | "OTP" | "NFC" | "LTE"
+        ) || lang_handler
+            .as_ref()
+            .is_some_and(|h| h.is_curated_spell_acronym(tok))
+    });
+    let mut s = cased
         .replace(['\u{201E}', '\u{201C}', '\u{201D}', '«', '»'], "\"")
         .replace(['\u{2018}', '\u{2019}'], "'")
         .replace(['\u{2212}', '\u{2010}', '\u{2011}', '\u{2012}', '\u{FE63}', '\u{FF0D}'], "-")
@@ -453,5 +465,37 @@ mod tests {
         assert_eq!(normalize_text(zh, "zho"), "ABC，你好！");
         let hi = "नमस्ते 𝐈𝐧𝐝𝐢𝐚।";
         assert_eq!(normalize_text(hi, "hin"), "नमस्ते India।");
+    }
+
+    #[test]
+    fn kokoro_lowercases_all_caps_headings_and_preserves_acronyms() {
+        assert_eq!(
+            normalize_text("PRAXIS-TEIL: WAS KANN EIN MENSCH JETZT TUN?", "deu"),
+            "praxis-teil: was kann ein mensch jetzt tun?"
+        );
+        assert_eq!(
+            normalize_text("ΕΗRLІCНЕ UΝЅΙСΗΕRНЕІТ UND ОFFΕΝΕ FRAGЕΝ", "deu"),
+            "ehrliche unsicherheit und offene fragen"
+        );
+        assert_eq!(
+            normalize_text("WAS IST KI?\nNormaler Satz.", "deu"),
+            "was ist KI?\nNormaler Satz."
+        );
+        assert_eq!(normalize_text("PDF", "deu"), "PDF");
+        assert_eq!(
+            normalize_text(
+                "Das Terminal blinkte. ZUGRIFF VERWEIGERT, BITTE JETZT EINGEBEN!",
+                "deu"
+            ),
+            "Das Terminal blinkte. zugriff verweigert, bitte jetzt eingeben!"
+        );
+        assert_eq!(
+            normalize_text("Er rief: „LAUFT SOFORT WEG, ES STÜRZT EIN!“", "deu"),
+            "Er rief: \"lauft sofort weg, es stürzt ein!\""
+        );
+        assert_eq!(
+            normalize_text("Er hat einen B. A. Abschluss.", "deu"),
+            "Er hat einen B. A. Abschluss."
+        );
     }
 }

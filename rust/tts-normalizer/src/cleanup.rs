@@ -240,6 +240,177 @@ pub fn pre_clean(raw: &str, emoji_strategy: EmojiStrategy) -> String {
     normalize_dashes_contextually(&md_cleaned)
 }
 
+/// Converts lines (or embedded sentences inside mixed-case lines) that consist
+/// exclusively of uppercase letters (ignoring digits, whitespace, and punctuation)
+/// to lowercase so TTS engines pronounce ALL-CAPS headings, shouts, and system
+/// messages naturally instead of spelling words out or distorting prosody.
+///
+/// - Full ALL-CAPS lines require at least 2 cased words and 6 uppercase letters.
+/// - Embedded ALL-CAPS sentences in mixed-case lines must end with sentence
+///   punctuation (`.`, `!`, `?`, `…`) and contain at least 3 cased words and
+///   8 uppercase letters so abbreviations like `"B. A."` stay untouched.
+/// - `preserve_token` lets callers keep known uppercase acronyms (e.g. `KI`, `EU`,
+///   `TTS`, `API`, `USD`) unchanged.
+pub fn lowercase_all_caps_lines<F>(input: &str, mut preserve_token: F) -> String
+where
+    F: FnMut(&str) -> bool,
+{
+    if input.is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::with_capacity(input.len());
+    for (idx, line) in input.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+
+        let (has_lower, upper_count, word_count) = analyze_caps_segment(line);
+        if !has_lower && word_count >= 2 && upper_count >= 6 {
+            lowercase_segment_preserving(line, &mut out, &mut preserve_token);
+            continue;
+        }
+
+        if !has_lower {
+            out.push_str(line);
+            continue;
+        }
+
+        // Mixed-case line: check individual sentence segments (and quote clauses after `:`).
+        let mut start = 0usize;
+        let bytes = line.as_bytes();
+        let mut chars = line.char_indices().peekable();
+        while let Some((byte_idx, ch)) = chars.next() {
+            let is_term = matches!(ch, '.' | '!' | '?' | '…');
+            let is_quote_colon = ch == ':'
+                && !(byte_idx > 0
+                    && bytes[byte_idx - 1].is_ascii_digit()
+                    && chars.peek().is_some_and(|&(_, next)| next.is_ascii_digit()));
+
+            if is_term {
+                let mut end = byte_idx + ch.len_utf8();
+                // Include trailing closing quotes/brackets with the sentence.
+                while let Some(&(next_idx, next_ch)) = chars.peek() {
+                    if is_closing_quote_or_paren(next_ch) {
+                        end = next_idx + next_ch.len_utf8();
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                let seg = &line[start..end];
+                push_maybe_lowercased_sentence(seg, &mut out, &mut preserve_token);
+                start = end;
+            } else if is_quote_colon {
+                let end = byte_idx + ch.len_utf8();
+                out.push_str(&line[start..end]);
+                start = end;
+            }
+        }
+        if start < line.len() {
+            let seg = &line[start..];
+            push_maybe_lowercased_sentence(seg, &mut out, &mut preserve_token);
+        }
+    }
+
+    out
+}
+
+fn analyze_caps_segment(segment: &str) -> (bool, usize, usize) {
+    let mut has_lower = false;
+    let mut upper_count = 0usize;
+    let mut word_count = 0usize;
+    let mut cur_word_len = 0usize;
+    let mut cur_word_has_upper = false;
+
+    for ch in segment.chars() {
+        if ch.is_lowercase() {
+            has_lower = true;
+            break;
+        }
+        if ch.is_alphabetic() {
+            cur_word_len += 1;
+            if ch.is_uppercase() {
+                upper_count += 1;
+                cur_word_has_upper = true;
+            }
+        } else if cur_word_len > 0 {
+            if cur_word_has_upper {
+                word_count += 1;
+            }
+            cur_word_len = 0;
+            cur_word_has_upper = false;
+        }
+    }
+    if !has_lower && cur_word_len > 0 && cur_word_has_upper {
+        word_count += 1;
+    }
+
+    (has_lower, upper_count, word_count)
+}
+
+fn is_closing_quote_or_paren(ch: char) -> bool {
+    matches!(
+        ch,
+        '"' | '\'' | '\u{201C}' | '\u{201D}' | '\u{2018}' | '\u{2019}' | '\u{00BB}' | '\u{203A}'
+            | ')' | ']'
+    )
+}
+
+fn ends_with_sentence_terminator(segment: &str) -> bool {
+    let trimmed = segment
+        .trim_end_matches(|c: char| c.is_whitespace() || is_closing_quote_or_paren(c));
+    trimmed
+        .chars()
+        .next_back()
+        .is_some_and(|c| matches!(c, '.' | '!' | '?' | '…'))
+}
+
+fn push_maybe_lowercased_sentence<F>(segment: &str, out: &mut String, preserve_token: &mut F)
+where
+    F: FnMut(&str) -> bool,
+{
+    let (has_lower, upper_count, word_count) = analyze_caps_segment(segment);
+    if !has_lower && word_count >= 3 && upper_count >= 8 && ends_with_sentence_terminator(segment) {
+        lowercase_segment_preserving(segment, out, preserve_token);
+    } else {
+        out.push_str(segment);
+    }
+}
+
+fn lowercase_segment_preserving<F>(segment: &str, out: &mut String, preserve_token: &mut F)
+where
+    F: FnMut(&str) -> bool,
+{
+    let mut tok = String::new();
+    for ch in segment.chars() {
+        if ch.is_alphabetic() {
+            tok.push(ch);
+        } else {
+            if !tok.is_empty() {
+                if preserve_token(&tok) {
+                    out.push_str(&tok);
+                } else {
+                    for lc in tok.chars().flat_map(|c| c.to_lowercase()) {
+                        out.push(lc);
+                    }
+                }
+                tok.clear();
+            }
+            out.push(ch);
+        }
+    }
+    if !tok.is_empty() {
+        if preserve_token(&tok) {
+            out.push_str(&tok);
+        } else {
+            for lc in tok.chars().flat_map(|c| c.to_lowercase()) {
+                out.push(lc);
+            }
+        }
+    }
+}
+
 fn strip_markdown_emphasis_stars(input: &str) -> String {
     if !input.contains('*') {
         return input.to_string();

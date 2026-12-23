@@ -311,9 +311,10 @@ fn acronyms_and_case_sensitivity() {
         "P D F and U S B"
     );
     // Common uppercase words and NASA must NOT be spelled letter-by-letter
+    // (full ALL-CAPS heading lines are lowercased for natural TTS prosody)
     assert_eq!(
         norm.normalize("HALLO NASA STOP", Language::De),
-        "HALLO NASA STOP"
+        "hallo nasa stop"
     );
     // Italian lowercase "api" (bees) must NOT become "A Pi I"
     let it_bees = norm.normalize("Le api volano vicino alla API.", Language::It);
@@ -704,4 +705,69 @@ fn homoglyphs_math_alphanumerics_ligatures_and_scientific_symbols_no_false_posit
     assert_eq!(norm.normalize("Frequenz ν", Language::De), "Frequenz ν");
     assert_eq!(norm.normalize("Dichte ρ", Language::De), "Dichte ρ");
     assert_eq!(norm.normalize("π", Language::De), "π");
+}
+
+#[test]
+fn all_caps_lines_are_lowercased_after_homoglyph_folding_and_preserve_acronyms() {
+    let norm = Normalizer::default();
+
+    // Example 1: ALL-CAPS heading with "JETZT" (must NOT be spelled out as an acronym)
+    assert_eq!(
+        norm.normalize("PRAXIS-TEIL: WAS KANN EIN MENSCH JETZT TUN?", Language::De),
+        "praxis-teil: was kann ein mensch jetzt tun?"
+    );
+
+    // Example 2: ALL-CAPS heading heavily obfuscated with Greek and Cyrillic homoglyphs
+    assert_eq!(
+        norm.normalize("ΕΗRLІCНЕ UΝЅΙСΗΕRНЕІТ UND ОFFΕΝΕ FRAGЕΝ", Language::De),
+        "ehrliche unsicherheit und offene fragen"
+    );
+
+    // Multiline text: only the ALL-CAPS heading line is lowercased; prose stays untouched
+    assert_eq!(
+        norm.normalize(
+            "PRAXIS-TEIL: WAS KANN EIN MENSCH JETZT TUN?\nHier folgt normaler Text.",
+            Language::De
+        ),
+        "praxis-teil: was kann ein mensch jetzt tun?\nHier folgt normaler Text."
+    );
+
+    // Known acronyms inside an ALL-CAPS heading stay uppercase and are expanded/spelled as usual
+    let ki_out = norm.normalize("WAS BEDEUTET KI HEUTE?", Language::De);
+    assert!(
+        ki_out.starts_with("was bedeutet "),
+        "expected heading lowercased, got: {ki_out}"
+    );
+    assert!(
+        ki_out.contains("Ka I"),
+        "expected KI acronym preserved and spelled, got: {ki_out}"
+    );
+
+    // Single-word uppercase tokens and short standalone acronyms stay untouched
+    assert_eq!(norm.normalize("ABCDEF", Language::De), "ABCDEF");
+    assert_eq!(norm.normalize("PDF", Language::De), "Pe De Eff");
+
+    // Embedded ALL-CAPS sentences in mixed-case lines (shouts, system messages)
+    assert_eq!(
+        norm.normalize(
+            "Das Terminal blinkte. ZUGRIFF VERWEIGERT, BITTE JETZT PASSWORT EINGEBEN!",
+            Language::De
+        ),
+        "Das Terminal blinkte. zugriff verweigert, bitte jetzt passwort eingeben!"
+    );
+    assert_eq!(
+        norm.normalize("Er rief: „LAUFT SOFORT WEG, ES STÜRZT EIN!“", Language::De),
+        "Er rief: lauft sofort weg, es stürzt ein!"
+    );
+
+    // Abbreviations and short acronym clusters in mixed-case lines stay untouched
+    assert_eq!(
+        norm.normalize("Er hat einen B. A. Abschluss.", Language::De),
+        "Er hat einen B. A. Abschluss."
+    );
+    let usb_line = norm.normalize("Normaler Satz. WAS IST KI HEUTE?", Language::De);
+    assert!(
+        usb_line.starts_with("Normaler Satz. was ist ") && usb_line.contains("Ka I"),
+        "expected embedded ALL-CAPS sentence lowercased with KI preserved, got: {usb_line}"
+    );
 }

@@ -961,20 +961,23 @@ fn normalize_for_pocket_meta(
 ) -> String {
     let pre = raw
         .trim()
-        .replace(['\n', '\r'], " ")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
         .replace(['’', '‘'], "'")
         .replace('…', "...");
     if pre.is_empty() {
         return String::new();
     }
-    if let Some(lang) =
+    let normalized = if let Some(lang) =
         NormLanguage::from_code(&meta.language).or_else(|| NormLanguage::from_code(iso3_lang))
     {
         normalizer.normalize(&pre, lang)
     } else {
         let cleaned = tts_normalizer::cleanup::pre_clean(&pre, normalizer.config().emoji_strategy);
-        tts_normalizer::cleanup::final_cleanup(&cleaned)
-    }
+        let cased = tts_normalizer::cleanup::lowercase_all_caps_lines(&cleaned, |_| false);
+        tts_normalizer::cleanup::final_cleanup(&cased)
+    };
+    normalized.replace('\n', " ")
 }
 
 /// Sanitizes normalized text against a Pocket TTS `SentencePieceTokenizer` vocabulary so

@@ -106,7 +106,17 @@ impl Normalizer {
         if pre.trim().is_empty() {
             return String::new();
         }
-        let processed = spans::run_pipeline(&pre, lang, &self.config, &self.lexicon);
+        let cased = cleanup::lowercase_all_caps_lines(&pre, |tok| {
+            lang.is_curated_spell_acronym(tok)
+                || self.lexicon.contains_term(lang.code(), tok)
+                || matches!(
+                    tok,
+                    "USD" | "EUR" | "GBP" | "CHF" | "MXN" | "JPY" | "CAD" | "AUD" | "BRL"
+                        | "CPU" | "GPU" | "TPU" | "USB" | "URL" | "USA" | "IBM" | "AMD"
+                        | "API" | "CLI" | "SDK" | "SLA" | "SSO" | "MFA" | "OTP" | "NFC" | "LTE"
+                )
+        });
+        let processed = spans::run_pipeline(&cased, lang, &self.config, &self.lexicon);
         cleanup::final_cleanup(&processed)
     }
 

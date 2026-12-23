@@ -194,6 +194,16 @@ impl Lexicon {
         Ok(count)
     }
 
+    /// Returns `true` if `term` exists as an exact key in the global or language-specific lexicon.
+    pub fn contains_term(&self, lang_code: &str, term: &str) -> bool {
+        let code = lang_code.trim().to_ascii_lowercase();
+        self.global.contains_key(term)
+            || self
+                .per_lang
+                .get(&code)
+                .is_some_and(|map| map.contains_key(term))
+    }
+
     /// Returns merged `(term, entry)` pairs sorted longest-first for `lang_code`.
     pub fn sorted_entries_for(&self, lang_code: &str) -> Vec<(String, LexiconEntry)> {
         let code = lang_code.trim().to_ascii_lowercase();

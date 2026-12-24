@@ -74,4 +74,11 @@ object KokikaiNative {
     external fun nativeSetDefaultVoice(locale: String, voiceId: String): Boolean
 
     external fun nativeSetPreferredPrecision(precision: String): Boolean
+
+    external fun nativeGetCustomMappingsJson(): String
+
+    external fun nativeSetCustomMappingsForLang(
+        langCode: String,
+        mappingsJson: String,
+    ): Boolean
 }

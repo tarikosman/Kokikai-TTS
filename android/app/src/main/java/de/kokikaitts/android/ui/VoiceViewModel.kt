@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 data class VoiceUiState(
@@ -37,6 +38,8 @@ data class VoiceUiState(
     val previewStatsText: String? = null,
     val customPreviewText: String = "",
     val statusMessage: String? = null,
+    val customMappings: Map<String, List<CustomMappingDto>> = emptyMap(),
+    val selectedMappingLanguage: String = "en",
 )
 
 class VoiceViewModel(application: Application) : AndroidViewModel(application) {
@@ -100,6 +103,62 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                     voices = catalog.voices,
                     previewStatsText = it.previewStatsText ?: ServiceTelemetry.lastStats,
                 )
+            }
+            loadCustomMappingsInternal()
+        }
+    }
+
+    private fun loadCustomMappingsInternal() {
+        val rawMappings = KokikaiNative.nativeGetCustomMappingsJson()
+        val parsed = runCatching {
+            json.decodeFromString<Map<String, List<CustomMappingDto>>>(rawMappings)
+        }.getOrNull() ?: return
+        _uiState.update { it.copy(customMappings = parsed) }
+    }
+
+    fun selectMappingLanguage(langCode: String) {
+        _uiState.update { it.copy(selectedMappingLanguage = langCode) }
+    }
+
+    fun addOrUpdateMapping(
+        langCode: String,
+        source: String,
+        target: String,
+        caseSensitive: Boolean,
+    ) {
+        if (source.isEmpty()) return
+        val current = _uiState.value.customMappings[langCode].orEmpty()
+        val entry = CustomMappingDto(
+            source = source,
+            target = target,
+            caseSensitive = caseSensitive,
+        )
+        val updated = MappingLanguages.upsert(current, entry)
+        persistMappingsForLanguage(langCode, updated)
+    }
+
+    fun deleteMapping(langCode: String, mapping: CustomMappingDto) {
+        val current = _uiState.value.customMappings[langCode].orEmpty()
+        val updated = MappingLanguages.remove(current, mapping)
+        persistMappingsForLanguage(langCode, updated)
+    }
+
+    private fun persistMappingsForLanguage(langCode: String, updated: List<CustomMappingDto>) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (!KokikaiApp.ensureInitialized(getApplication())) {
+                _uiState.update {
+                    it.copy(statusMessage = "TTS-Engine ist noch nicht bereit.")
+                }
+                return@launch
+            }
+            val payload = json.encodeToString(updated)
+            val ok = KokikaiNative.nativeSetCustomMappingsForLang(langCode, payload)
+            if (ok) {
+                loadCustomMappingsInternal()
+            } else {
+                _uiState.update {
+                    it.copy(statusMessage = "Mapping konnte nicht gespeichert werden.")
+                }
             }
         }
     }

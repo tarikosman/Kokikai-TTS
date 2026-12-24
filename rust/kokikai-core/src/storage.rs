@@ -10,6 +10,7 @@ use crate::catalog::{
     LANG_COUNTRY_AVAILABLE, LANG_COUNTRY_VAR_AVAILABLE, LANG_MISSING_DATA, LANG_NOT_SUPPORTED,
     VOICE_CATALOG,
 };
+use crate::custom_mappings::{normalize_mapping_lang, CustomMapping};
 use crate::error::Result;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +44,9 @@ pub struct PersistedState {
     /// Key: Android locale tag e.g. `"deu-DEU"` or `"eng-USA"` -> `voice_id`.
     #[serde(default)]
     pub default_voices: HashMap<String, String>,
+    /// Key: canonical ISO-639-1 language code (e.g. `"en"`, `"de"`) -> user pronunciation mappings.
+    #[serde(default)]
+    pub custom_mappings: HashMap<String, Vec<CustomMapping>>,
 }
 
 /// View model serialized to JSON for the Kotlin UI & Android TTS settings.
@@ -209,6 +213,34 @@ impl StorageManager {
         {
             let mut guard = self.state.write().unwrap();
             guard.preferred_precision = precision;
+        }
+        self.persist()
+    }
+
+    pub fn custom_mappings(&self) -> HashMap<String, Vec<CustomMapping>> {
+        self.state.read().unwrap().custom_mappings.clone()
+    }
+
+    pub fn set_custom_mappings_for_lang(
+        &self,
+        lang_code: &str,
+        mappings: Vec<CustomMapping>,
+    ) -> Result<()> {
+        let key = normalize_mapping_lang(lang_code);
+        if key.is_empty() {
+            return Ok(());
+        }
+        let cleaned: Vec<CustomMapping> = mappings
+            .into_iter()
+            .filter(|m| !m.source.is_empty())
+            .collect();
+        {
+            let mut guard = self.state.write().unwrap();
+            if cleaned.is_empty() {
+                guard.custom_mappings.remove(&key);
+            } else {
+                guard.custom_mappings.insert(key, cleaned);
+            }
         }
         self.persist()
     }
@@ -890,6 +922,50 @@ mod tests {
             mgr.resolve_voice_for_request("JuergenPocket", "deu", "DEU").unwrap().id,
             "pk_de_juergen"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persists_custom_mappings_per_language() {
+        let dir = temp_storage_dir("custom_mappings_persist");
+        let mgr = StorageManager::open(&dir).unwrap();
+        assert!(mgr.custom_mappings().is_empty());
+
+        mgr.set_custom_mappings_for_lang(
+            "eng",
+            vec![
+                CustomMapping {
+                    source: "Exp".to_string(),
+                    target: "Experience".to_string(),
+                    case_sensitive: false,
+                },
+                CustomMapping {
+                    source: "[".to_string(),
+                    target: "System: ".to_string(),
+                    case_sensitive: false,
+                },
+                CustomMapping {
+                    source: "".to_string(),
+                    target: "ignored".to_string(),
+                    case_sensitive: false,
+                },
+            ],
+        )
+        .unwrap();
+
+        let reopened = StorageManager::open(&dir).unwrap();
+        let loaded = reopened.custom_mappings();
+        let en = loaded.get("en").expect("expected 'en' key");
+        assert_eq!(en.len(), 2);
+        assert_eq!(en[0].source, "Exp");
+        assert_eq!(en[0].target, "Experience");
+        assert_eq!(en[1].source, "[");
+        assert_eq!(en[1].target, "System: ");
+
+        reopened.set_custom_mappings_for_lang("en", vec![]).unwrap();
+        let cleared = StorageManager::open(&dir).unwrap().custom_mappings();
+        assert!(!cleared.contains_key("en"));
 
         let _ = fs::remove_dir_all(&dir);
     }

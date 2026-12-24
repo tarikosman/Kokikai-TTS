@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod catalog;
+pub mod custom_mappings;
 pub mod downloader;
 pub mod engines;
 pub mod error;
@@ -9,11 +10,13 @@ pub mod phonemizer;
 pub mod storage;
 pub use tts_normalizer;
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::catalog::{find_voice, EngineKind, ModelPrecision};
+use crate::custom_mappings::{apply_custom_mappings, CustomMapping};
 use crate::downloader::{DownloadManager, DownloadProgress};
 use crate::engines::{KokoroEngine, OrtEnvHolder, PocketTtsEngine, SynthesisStats};
 use crate::error::{Result, TtsError};
@@ -160,6 +163,18 @@ impl TtsRuntime {
         self.storage.set_preferred_precision(precision)
     }
 
+    pub fn custom_mappings(&self) -> HashMap<String, Vec<CustomMapping>> {
+        self.storage.custom_mappings()
+    }
+
+    pub fn set_custom_mappings_for_lang(
+        &self,
+        lang_code: &str,
+        mappings: Vec<CustomMapping>,
+    ) -> Result<()> {
+        self.storage.set_custom_mappings_for_lang(lang_code, mappings)
+    }
+
     pub fn synthesize_stream<F>(
         &self,
         text: &str,
@@ -185,13 +200,16 @@ impl TtsRuntime {
             }
         }
 
+        let mappings = self.storage.custom_mappings();
+        let effective_text = apply_custom_mappings(text, spec.iso3_lang, &mappings);
+
         let res = match spec.engine {
             EngineKind::Kokoro => {
                 self.pocket_engine.unload();
                 self.kokoro_engine.synthesize_streaming(
                     &self.storage,
                     self.phonemizer.as_ref(),
-                    text,
+                    &effective_text,
                     spec.id,
                     lang,
                     country,
@@ -204,7 +222,7 @@ impl TtsRuntime {
                 self.kokoro_engine.unload();
                 self.pocket_engine.synthesize_streaming(
                     &self.storage,
-                    text,
+                    &effective_text,
                     spec.id,
                     lang,
                     country,

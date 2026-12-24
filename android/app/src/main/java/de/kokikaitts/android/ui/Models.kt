@@ -66,3 +66,58 @@ data class ActiveDownloadState(
     val totalBytes: Long,
     val percent: Int,
 )
+
+@Serializable
+data class CustomMappingDto(
+    val source: String,
+    val target: String,
+    @SerialName("case_sensitive") val caseSensitive: Boolean = false,
+)
+
+data class MappingLanguageOption(
+    val code: String,
+    val label: String,
+)
+
+object MappingLanguages {
+    val ALL: List<MappingLanguageOption> = listOf(
+        MappingLanguageOption("de", "Deutsch"),
+        MappingLanguageOption("en", "Englisch"),
+        MappingLanguageOption("es", "Spanisch"),
+        MappingLanguageOption("fr", "Französisch"),
+        MappingLanguageOption("it", "Italienisch"),
+        MappingLanguageOption("pt", "Portugiesisch"),
+        MappingLanguageOption("hi", "Hindi"),
+        MappingLanguageOption("ja", "Japanisch"),
+        MappingLanguageOption("zh", "Chinesisch"),
+    )
+
+    fun labelFor(code: String): String {
+        return ALL.firstOrNull { it.code == code }?.label ?: code.uppercase()
+    }
+
+    fun upsert(
+        current: List<CustomMappingDto>,
+        entry: CustomMappingDto,
+    ): List<CustomMappingDto> {
+        val idx = current.indexOfFirst {
+            it.source == entry.source && it.caseSensitive == entry.caseSensitive
+        }
+        return if (idx >= 0) {
+            current.toMutableList().apply { this[idx] = entry }
+        } else {
+            current + entry
+        }
+    }
+
+    fun remove(
+        current: List<CustomMappingDto>,
+        entry: CustomMappingDto,
+    ): List<CustomMappingDto> {
+        return current.filterNot {
+            it.source == entry.source &&
+                it.target == entry.target &&
+                it.caseSensitive == entry.caseSensitive
+        }
+    }
+}

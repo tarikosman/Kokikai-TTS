@@ -432,3 +432,44 @@ pub extern "system" fn Java_de_kokikaitts_android_KokikaiNative_nativeLoadLexico
         }
     }
 }
+
+#[no_mangle]
+pub extern "system" fn Java_de_kokikaitts_android_KokikaiNative_nativeGetCustomMappingsJson(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let Some(rt) = RUNTIME.get() else {
+        return to_jstring(&mut env, "{}");
+    };
+    let json = serde_json::to_string(&rt.custom_mappings()).unwrap_or_else(|_| "{}".to_string());
+    to_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_de_kokikaitts_android_KokikaiNative_nativeSetCustomMappingsForLang(
+    mut env: JNIEnv,
+    _class: JClass,
+    lang: JString,
+    mappings_json: JString,
+) -> jboolean {
+    let Some(rt) = RUNTIME.get() else {
+        return JNI_FALSE;
+    };
+    let lang_str = get_str(&mut env, &lang);
+    let payload = get_str(&mut env, &mappings_json);
+    let parsed: Vec<kokikai_core::custom_mappings::CustomMapping> =
+        match serde_json::from_str(&payload) {
+            Ok(v) => v,
+            Err(e) => {
+                log::error!("nativeSetCustomMappingsForLang invalid JSON: {e}");
+                return JNI_FALSE;
+            }
+        };
+    match rt.set_custom_mappings_for_lang(&lang_str, parsed) {
+        Ok(()) => JNI_TRUE,
+        Err(e) => {
+            log::error!("nativeSetCustomMappingsForLang failed: {e}");
+            JNI_FALSE
+        }
+    }
+}

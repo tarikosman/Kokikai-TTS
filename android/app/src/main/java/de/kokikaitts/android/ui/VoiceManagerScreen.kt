@@ -41,11 +41,13 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -72,6 +74,7 @@ fun VoiceManagerScreen(viewModel: VoiceViewModel) {
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     var showPrecisionDialog by remember { mutableStateOf(false) }
+    var selectedTab by remember { mutableStateOf(0) }
 
     LaunchedEffect(state.statusMessage) {
         val msg = state.statusMessage
@@ -153,13 +156,43 @@ fun VoiceManagerScreen(viewModel: VoiceViewModel) {
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
     ) { innerPadding ->
-        LazyColumn(
+        val totalMappings = remember(state.customMappings) {
+            state.customMappings.values.sumOf { it.size }
+        }
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            PrimaryTabRow(selectedTabIndex = selectedTab) {
+                Tab(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    text = { Text("Stimmen") },
+                )
+                Tab(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    text = {
+                        Text(if (totalMappings > 0) "Mappings ($totalMappings)" else "Mappings")
+                    },
+                )
+            }
+
+            if (selectedTab == 1) {
+                MappingsTabContent(
+                    selectedLanguage = state.selectedMappingLanguage,
+                    allMappings = state.customMappings,
+                    onSelectLanguage = viewModel::selectMappingLanguage,
+                    onAddMapping = viewModel::addOrUpdateMapping,
+                    onDeleteMapping = viewModel::deleteMapping,
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
             item {
                 EngineSetupCard(
                     precision = state.preferredPrecision,
@@ -280,6 +313,8 @@ fun VoiceManagerScreen(viewModel: VoiceViewModel) {
                         onSetDefault = { viewModel.setDefaultVoice(voice) },
                         onDelete = { viewModel.deleteVoice(voice.id) },
                     )
+                }
+            }
                 }
             }
         }

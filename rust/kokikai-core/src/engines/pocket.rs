@@ -2,6 +2,7 @@ use ort::session::builder::GraphOptimizationLevel;
 use ort::session::{Session, SessionInputValue};
 use ort::value::{DynValue, Tensor};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -201,7 +202,6 @@ struct LoadedPocketBundle {
 }
 
 struct LoadedPocketVoice {
-    voice_id: String,
     pack_id: ModelPackId,
     flow_state_template: Vec<StateTensorTemplate>,
 }
@@ -209,7 +209,7 @@ struct LoadedPocketVoice {
 pub struct PocketTtsEngine {
     env_holder: Arc<OrtEnvHolder>,
     bundle_state: Arc<Mutex<Option<LoadedPocketBundle>>>,
-    voice_cache: Arc<Mutex<Option<LoadedPocketVoice>>>,
+    voice_cache: Arc<Mutex<HashMap<String, LoadedPocketVoice>>>,
     normalizer: Arc<RwLock<Normalizer>>,
     perf_threads: usize,
 }
@@ -219,7 +219,7 @@ impl PocketTtsEngine {
         Self {
             env_holder,
             bundle_state: Arc::new(Mutex::new(None)),
-            voice_cache: Arc::new(Mutex::new(None)),
+            voice_cache: Arc::new(Mutex::new(HashMap::new())),
             normalizer: Arc::new(RwLock::new(Normalizer::default())),
             perf_threads: detect_performance_core_count(),
         }
@@ -245,7 +245,7 @@ impl PocketTtsEngine {
 
     pub fn unload(&self) {
         *self.bundle_state.lock().unwrap() = None;
-        *self.voice_cache.lock().unwrap() = None;
+        self.voice_cache.lock().unwrap().clear();
     }
 
     pub fn load_voice(&self, storage: &StorageManager, voice_id: &str) -> Result<()> {
@@ -274,6 +274,7 @@ impl PocketTtsEngine {
 
         if !already {
             *bguard = None;
+            self.voice_cache.lock().unwrap().clear();
             let env = self.env_holder.ensure_env()?;
 
             let meta_raw = fs::read_to_string(bundle_dir.join("bundle.json"))?;
@@ -330,8 +331,8 @@ impl PocketTtsEngine {
     ) -> Result<Vec<StateTensorTemplate>> {
         {
             let vguard = self.voice_cache.lock().unwrap();
-            if let Some(cached) = vguard.as_ref() {
-                if cached.voice_id == spec.id && cached.pack_id == spec.model_pack {
+            if let Some(cached) = vguard.get(spec.id) {
+                if cached.pack_id == spec.model_pack {
                     return Ok(cached.flow_state_template.clone());
                 }
             }
@@ -370,11 +371,13 @@ impl PocketTtsEngine {
         }
 
         let mut vguard = self.voice_cache.lock().unwrap();
-        *vguard = Some(LoadedPocketVoice {
-            voice_id: spec.id.to_string(),
-            pack_id: spec.model_pack,
-            flow_state_template: flow_state_template.clone(),
-        });
+        vguard.insert(
+            spec.id.to_string(),
+            LoadedPocketVoice {
+                pack_id: spec.model_pack,
+                flow_state_template: flow_state_template.clone(),
+            },
+        );
 
         Ok(flow_state_template)
     }

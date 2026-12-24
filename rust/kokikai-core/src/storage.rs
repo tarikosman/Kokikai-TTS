@@ -12,6 +12,7 @@ use crate::catalog::{
 };
 use crate::custom_mappings::{normalize_mapping_lang, CustomMapping};
 use crate::error::Result;
+use crate::multi_voice::{MultiVoiceConfigView, MultiVoiceTrigger};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstalledModelRecord {
@@ -47,6 +48,12 @@ pub struct PersistedState {
     /// Key: canonical ISO-639-1 language code (e.g. `"en"`, `"de"`) -> user pronunciation mappings.
     #[serde(default)]
     pub custom_mappings: HashMap<String, Vec<CustomMapping>>,
+    /// Key: engine id (`"pocket_tts"` | `"kokoro"`) -> whether Multi-Voice switching is enabled.
+    #[serde(default)]
+    pub multi_voice_enabled: HashMap<String, bool>,
+    /// Key: `voice_id` (e.g. `"pk_en_charles"`) -> activation sequences configured for that voice.
+    #[serde(default)]
+    pub multi_voice_sequences: HashMap<String, Vec<String>>,
 }
 
 /// View model serialized to JSON for the Kotlin UI & Android TTS settings.
@@ -245,6 +252,159 @@ impl StorageManager {
         self.persist()
     }
 
+    pub fn is_multi_voice_enabled(&self, engine: &str) -> bool {
+        let key = engine.trim().to_ascii_lowercase();
+        self.state
+            .read()
+            .unwrap()
+            .multi_voice_enabled
+            .get(&key)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub fn set_multi_voice_enabled(&self, engine: &str, enabled: bool) -> Result<()> {
+        let key = engine.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return Ok(());
+        }
+        {
+            let mut guard = self.state.write().unwrap();
+            guard.multi_voice_enabled.insert(key, enabled);
+        }
+        self.persist()
+    }
+
+    pub fn multi_voice_config_view(&self) -> MultiVoiceConfigView {
+        let guard = self.state.read().unwrap();
+        let mut orphans: Vec<String> = guard
+            .multi_voice_sequences
+            .iter()
+            .filter(|(vid, seqs)| !seqs.is_empty() && !guard.installed_voices.contains_key(*vid))
+            .map(|(vid, _)| vid.clone())
+            .collect();
+        orphans.sort();
+        MultiVoiceConfigView {
+            enabled: guard.multi_voice_enabled.clone(),
+            sequences: guard.multi_voice_sequences.clone(),
+            orphans,
+        }
+    }
+
+    /// Returns all active Multi-Voice triggers for installed voices belonging to `model_pack`.
+    /// Triggers belonging to uninstalled/orphan voices or other model packs are ignored.
+    pub fn active_multi_voice_triggers_for_pack(
+        &self,
+        model_pack: ModelPackId,
+    ) -> Vec<MultiVoiceTrigger> {
+        let guard = self.state.read().unwrap();
+        let mut triggers = Vec::new();
+        for (voice_id, seqs) in &guard.multi_voice_sequences {
+            if !guard.installed_voices.contains_key(voice_id) {
+                continue;
+            }
+            let Some(spec) = find_voice(voice_id) else {
+                continue;
+            };
+            if spec.model_pack != model_pack {
+                continue;
+            }
+            for seq in seqs {
+                if !seq.is_empty() {
+                    triggers.push(MultiVoiceTrigger {
+                        voice_id: voice_id.clone(),
+                        sequence: seq.clone(),
+                    });
+                }
+            }
+        }
+        triggers
+    }
+
+    /// Persists activation sequences for `voice_id`.
+    /// Rejects duplicate sequences that are already assigned to another voice in the same `ModelPackId`.
+    pub fn set_multi_voice_sequences_for_voice(
+        &self,
+        voice_id: &str,
+        sequences: Vec<String>,
+    ) -> std::result::Result<(), String> {
+        let Some(target_spec) = find_voice(voice_id) else {
+            return Err(format!("Unbekannte Stimme: {voice_id}"));
+        };
+
+        let mut cleaned: Vec<String> = Vec::new();
+        for seq in sequences {
+            if seq.is_empty() {
+                continue;
+            }
+            if !cleaned.contains(&seq) {
+                cleaned.push(seq);
+            }
+        }
+
+        {
+            let mut guard = self.state.write().unwrap();
+            // Conflict check against other installed voices sharing the same model_pack
+            for (other_vid, other_seqs) in &guard.multi_voice_sequences {
+                if other_vid == voice_id {
+                    continue;
+                }
+                let Some(other_spec) = find_voice(other_vid) else {
+                    continue;
+                };
+                if other_spec.model_pack != target_spec.model_pack {
+                    continue;
+                }
+                if !guard.installed_voices.contains_key(other_vid) {
+                    continue;
+                }
+                for seq in &cleaned {
+                    if other_seqs.contains(seq) {
+                        return Err(format!(
+                            "Sequenz '{}' wird bereits von '{}' verwendet.",
+                            seq, other_spec.display_name
+                        ));
+                    }
+                }
+            }
+
+            if cleaned.is_empty() {
+                guard.multi_voice_sequences.remove(voice_id);
+            } else {
+                guard
+                    .multi_voice_sequences
+                    .insert(voice_id.to_string(), cleaned);
+                // Automatically enable Multi-Voice for this voice's engine to avoid user errors
+                guard
+                    .multi_voice_enabled
+                    .insert(target_spec.engine.as_str().to_string(), true);
+            }
+        }
+
+        self.persist().map_err(|e| e.to_string())
+    }
+
+    pub fn clear_orphan_multi_voice_sequences(&self) -> Result<usize> {
+        let removed_count = {
+            let mut guard = self.state.write().unwrap();
+            let orphans: Vec<String> = guard
+                .multi_voice_sequences
+                .keys()
+                .filter(|vid| !guard.installed_voices.contains_key(*vid))
+                .cloned()
+                .collect();
+            let count = orphans.len();
+            for vid in orphans {
+                guard.multi_voice_sequences.remove(&vid);
+            }
+            count
+        };
+        if removed_count > 0 {
+            self.persist()?;
+        }
+        Ok(removed_count)
+    }
+
     pub fn effective_precision_for(&self, pack: ModelPackId, requested: Option<ModelPrecision>) -> ModelPrecision {
         if pack.supports_precision() {
             requested.unwrap_or_else(|| self.preferred_precision())
@@ -385,6 +545,11 @@ impl StorageManager {
                 if path.exists() {
                     let _ = fs::remove_file(path);
                 }
+                removed = true;
+            }
+
+            // Always remove Multi-Voice activation sequences when deleting a voice
+            if guard.multi_voice_sequences.remove(voice_id).is_some() {
                 removed = true;
             }
 
@@ -966,6 +1131,104 @@ mod tests {
         reopened.set_custom_mappings_for_lang("en", vec![]).unwrap();
         let cleared = StorageManager::open(&dir).unwrap().custom_mappings();
         assert!(!cleared.contains_key("en"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_voice_persists_validates_conflicts_cleans_on_delete_and_detects_orphans() {
+        let dir = temp_storage_dir("multi_voice_lifecycle");
+        let mgr = StorageManager::open(&dir).unwrap();
+
+        let anna = find_voice("pk_en_anna").unwrap();
+        let charles = find_voice("pk_en_charles").unwrap();
+        let bdir = mgr
+            .models_dir()
+            .join(anna.model_pack.model_filename(ModelPrecision::Q8));
+        fs::create_dir_all(&bdir).unwrap();
+        for f in anna.model_pack.bundle_files(ModelPrecision::Q8) {
+            fs::write(bdir.join(f.filename), b"dummy").unwrap();
+        }
+        mgr.record_model_installed(
+            anna.model_pack,
+            ModelPrecision::Q8,
+            anna.model_pack.model_filename(ModelPrecision::Q8).to_string(),
+            30,
+        )
+        .unwrap();
+
+        for v in [anna, charles] {
+            fs::write(mgr.voices_dir().join(v.voice_filename), b"dummy").unwrap();
+            mgr.record_voice_installed(v, 5, 100).unwrap();
+        }
+
+        // Initially disabled; adding a sequence automatically enables Multi-Voice for the engine
+        assert!(!mgr.is_multi_voice_enabled("pocket_tts"));
+        mgr.set_multi_voice_sequences_for_voice("pk_en_charles", vec!["[".to_string()])
+            .unwrap();
+        assert!(mgr.is_multi_voice_enabled("pocket_tts"));
+
+        mgr.set_multi_voice_sequences_for_voice("pk_en_anna", vec!["]".to_string()])
+            .unwrap();
+
+        // Duplicate sequence within same model pack must be rejected
+        let conflict = mgr.set_multi_voice_sequences_for_voice("pk_en_anna", vec!["[".to_string()]);
+        assert!(conflict.is_err());
+
+        // Disable keeps sequences intact; modifying a sequence re-enables Multi-Voice
+        mgr.set_multi_voice_enabled("pocket_tts", false).unwrap();
+        assert!(!mgr.is_multi_voice_enabled("pocket_tts"));
+        assert_eq!(
+            mgr.multi_voice_config_view().sequences.get("pk_en_charles"),
+            Some(&vec!["[".to_string()])
+        );
+        mgr.set_multi_voice_sequences_for_voice(
+            "pk_en_charles",
+            vec!["[".to_string(), "{".to_string()],
+        )
+        .unwrap();
+        assert!(mgr.is_multi_voice_enabled("pocket_tts"));
+        mgr.set_multi_voice_enabled("pocket_tts", false).unwrap();
+        assert!(!mgr.is_multi_voice_enabled("pocket_tts"));
+        assert_eq!(
+            mgr.multi_voice_config_view().sequences.get("pk_en_charles"),
+            Some(&vec!["[".to_string(), "{".to_string()])
+        );
+
+        // Active triggers include both installed voices in PocketEn (2 for charles + 1 for anna)
+        let triggers = mgr.active_multi_voice_triggers_for_pack(ModelPackId::PocketEn);
+        assert_eq!(triggers.len(), 3);
+
+        // Deleting a voice immediately removes its activation sequences
+        assert!(mgr.delete_voice("pk_en_charles").unwrap());
+        assert!(!mgr
+            .multi_voice_config_view()
+            .sequences
+            .contains_key("pk_en_charles"));
+
+        // Orphan detection: inject a sequence for an uninstalled voice directly in state.json
+        let state_path = dir.join("state.json");
+        let mut persisted: PersistedState =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        persisted
+            .multi_voice_sequences
+            .insert("pk_en_alba".to_string(), vec!["{".to_string()]);
+        fs::write(
+            &state_path,
+            serde_json::to_string_pretty(&persisted).unwrap(),
+        )
+        .unwrap();
+
+        let reopened = StorageManager::open(&dir).unwrap();
+        let cfg = reopened.multi_voice_config_view();
+        assert_eq!(cfg.orphans, vec!["pk_en_alba".to_string()]);
+        // Orphan trigger must be ignored during active trigger lookup
+        let active_after = reopened.active_multi_voice_triggers_for_pack(ModelPackId::PocketEn);
+        assert!(active_after.iter().all(|t| t.voice_id != "pk_en_alba"));
+
+        // Explicit orphan cleanup removes them
+        assert_eq!(reopened.clear_orphan_multi_voice_sequences().unwrap(), 1);
+        assert!(reopened.multi_voice_config_view().orphans.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

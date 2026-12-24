@@ -31,7 +31,7 @@ data class VoiceUiState(
     val preBufferSentences: Int = 0,
     val totalDiskBytes: Long = 0L,
     val voices: List<VoiceStatusDto> = emptyList(),
-    val selectedEngine: String = "ALL",
+    val selectedEngine: String = EngineCatalog.DEFAULT_ENGINE,
     val selectedLanguageCode: String = "ALL",
     val activeDownloads: Map<String, ActiveDownloadState> = emptyMap(),
     val playingVoiceId: String? = null,
@@ -40,6 +40,10 @@ data class VoiceUiState(
     val statusMessage: String? = null,
     val customMappings: Map<String, List<CustomMappingDto>> = emptyMap(),
     val selectedMappingLanguage: String = "en",
+    val multiVoiceEnabled: Map<String, Boolean> = emptyMap(),
+    val multiVoiceSequences: Map<String, List<String>> = emptyMap(),
+    val orphanMultiVoiceVoices: List<String> = emptyList(),
+    val expandedMultiVoiceVoiceId: String? = null,
 )
 
 class VoiceViewModel(application: Application) : AndroidViewModel(application) {
@@ -105,6 +109,7 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             loadCustomMappingsInternal()
+            loadMultiVoiceConfigInternal()
         }
     }
 
@@ -114,6 +119,112 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
             json.decodeFromString<Map<String, List<CustomMappingDto>>>(rawMappings)
         }.getOrNull() ?: return
         _uiState.update { it.copy(customMappings = parsed) }
+    }
+
+    private fun loadMultiVoiceConfigInternal() {
+        val raw = KokikaiNative.nativeGetMultiVoiceConfigJson()
+        val parsed = runCatching {
+            json.decodeFromString<MultiVoiceConfigDto>(raw)
+        }.getOrNull() ?: return
+        _uiState.update {
+            it.copy(
+                multiVoiceEnabled = parsed.enabled,
+                multiVoiceSequences = parsed.sequences,
+                orphanMultiVoiceVoices = parsed.orphans,
+            )
+        }
+    }
+
+    fun setMultiVoiceEnabled(engine: String, enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (!KokikaiApp.ensureInitialized(getApplication())) return@launch
+            val ok = KokikaiNative.nativeSetMultiVoiceEnabled(engine, enabled)
+            if (ok) {
+                loadMultiVoiceConfigInternal()
+            } else {
+                _uiState.update {
+                    it.copy(statusMessage = "Multi-Voice-Status konnte nicht gespeichert werden.")
+                }
+            }
+        }
+    }
+
+    fun toggleMultiVoiceExpanded(voiceId: String) {
+        _uiState.update { state ->
+            state.copy(
+                expandedMultiVoiceVoiceId = if (state.expandedMultiVoiceVoiceId == voiceId) {
+                    null
+                } else {
+                    voiceId
+                },
+            )
+        }
+    }
+
+    fun addMultiVoiceSequence(voiceId: String, sequence: String) {
+        if (sequence.isEmpty()) return
+        val current = _uiState.value.multiVoiceSequences[voiceId].orEmpty()
+        if (current.contains(sequence)) return
+        persistMultiVoiceSequences(voiceId, current + sequence)
+    }
+
+    fun deleteMultiVoiceSequence(voiceId: String, sequence: String) {
+        val current = _uiState.value.multiVoiceSequences[voiceId].orEmpty()
+        persistMultiVoiceSequences(voiceId, current.filterNot { it == sequence })
+    }
+
+    private fun persistMultiVoiceSequences(voiceId: String, updated: List<String>) {
+        val engineId = _uiState.value.voices.firstOrNull { it.id == voiceId }?.engine
+            ?: _uiState.value.selectedEngine
+        val wasEnabled = _uiState.value.multiVoiceEnabled[engineId] == true
+        viewModelScope.launch(Dispatchers.IO) {
+            if (!KokikaiApp.ensureInitialized(getApplication())) {
+                _uiState.update { it.copy(statusMessage = "TTS-Engine ist noch nicht bereit.") }
+                return@launch
+            }
+            val payload = json.encodeToString(updated)
+            val rawResult = KokikaiNative.nativeSetMultiVoiceSequences(voiceId, payload)
+            val result = runCatching {
+                json.decodeFromString<MultiVoiceSaveResultDto>(rawResult)
+            }.getOrNull()
+            if (result?.ok == true) {
+                loadMultiVoiceConfigInternal()
+                val nowEnabled = _uiState.value.multiVoiceEnabled[engineId] == true
+                if (!wasEnabled && nowEnabled) {
+                    _uiState.update {
+                        it.copy(
+                            statusMessage = "Multi-Voice für ${EngineCatalog.labelFor(engineId)} automatisch aktiviert.",
+                        )
+                    }
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        statusMessage = result?.error
+                            ?: "Aktivierungssequenz konnte nicht gespeichert werden.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearOrphanMultiVoiceSequences() {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (!KokikaiApp.ensureInitialized(getApplication())) return@launch
+            val cleared = KokikaiNative.nativeClearOrphanMultiVoiceSequences()
+            loadMultiVoiceConfigInternal()
+            if (cleared > 0) {
+                _uiState.update {
+                    it.copy(
+                        statusMessage = if (cleared == 1) {
+                            "1 verwaiste Multi-Voice-Konfiguration gelöscht."
+                        } else {
+                            "$cleared verwaiste Multi-Voice-Konfigurationen gelöscht."
+                        },
+                    )
+                }
+            }
+        }
     }
 
     fun selectMappingLanguage(langCode: String) {
@@ -164,7 +275,13 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectEngineFilter(engine: String) {
-        _uiState.update { it.copy(selectedEngine = engine) }
+        _uiState.update {
+            it.copy(
+                selectedEngine = engine,
+                selectedLanguageCode = "ALL",
+                expandedMultiVoiceVoiceId = null,
+            )
+        }
     }
 
     fun selectLanguageFilter(languageCode: String) {
@@ -253,6 +370,9 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteVoice(voiceId: String) {
         if (_uiState.value.playingVoiceId == voiceId) {
             stopPreview()
+        }
+        if (_uiState.value.expandedMultiVoiceVoiceId == voiceId) {
+            _uiState.update { it.copy(expandedMultiVoiceVoiceId = null) }
         }
         viewModelScope.launch(Dispatchers.IO) {
             KokikaiNative.nativeDeleteVoice(voiceId)

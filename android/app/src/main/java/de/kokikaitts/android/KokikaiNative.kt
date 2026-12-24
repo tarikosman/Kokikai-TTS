@@ -81,4 +81,18 @@ object KokikaiNative {
         langCode: String,
         mappingsJson: String,
     ): Boolean
+
+    external fun nativeGetMultiVoiceConfigJson(): String
+
+    external fun nativeSetMultiVoiceEnabled(
+        engine: String,
+        enabled: Boolean,
+    ): Boolean
+
+    external fun nativeSetMultiVoiceSequences(
+        voiceId: String,
+        sequencesJson: String,
+    ): String
+
+    external fun nativeClearOrphanMultiVoiceSequences(): Int
 }

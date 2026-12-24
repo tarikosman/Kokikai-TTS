@@ -2,6 +2,7 @@ use ort::environment::Environment;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
 use ort::value::Tensor;
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,7 +33,6 @@ struct LoadedModel {
 }
 
 struct LoadedVoice {
-    voice_id: String,
     embedding: Arc<VoiceEmbedding>,
 }
 
@@ -45,7 +45,7 @@ struct SynthesizedChunk {
 pub struct KokoroEngine {
     env_holder: Arc<OrtEnvHolder>,
     model_state: Arc<Mutex<Option<LoadedModel>>>,
-    voice_cache: Arc<Mutex<Option<LoadedVoice>>>,
+    voice_cache: Arc<Mutex<HashMap<String, LoadedVoice>>>,
     perf_threads: usize,
 }
 
@@ -59,14 +59,14 @@ impl KokoroEngine {
         Self {
             env_holder,
             model_state: Arc::new(Mutex::new(None)),
-            voice_cache: Arc::new(Mutex::new(None)),
+            voice_cache: Arc::new(Mutex::new(HashMap::new())),
             perf_threads,
         }
     }
 
     pub fn unload(&self) {
         *self.model_state.lock().unwrap() = None;
-        *self.voice_cache.lock().unwrap() = None;
+        self.voice_cache.lock().unwrap().clear();
     }
 
     fn ensure_ort_env(&self) -> Result<&Environment> {
@@ -101,20 +101,19 @@ impl KokoroEngine {
         // 1. Load or reuse cached voice embedding
         let embedding = {
             let vguard = self.voice_cache.lock().unwrap();
-            vguard
-                .as_ref()
-                .filter(|c| c.voice_id == spec.id)
-                .map(|c| c.embedding.clone())
+            vguard.get(spec.id).map(|c| c.embedding.clone())
         };
         let embedding = match embedding {
             Some(emb) => emb,
             None => {
                 let emb = Arc::new(VoiceEmbedding::from_file(&voice_path, spec.voice_format)?);
                 let mut vguard = self.voice_cache.lock().unwrap();
-                *vguard = Some(LoadedVoice {
-                    voice_id: spec.id.to_string(),
-                    embedding: emb.clone(),
-                });
+                vguard.insert(
+                    spec.id.to_string(),
+                    LoadedVoice {
+                        embedding: emb.clone(),
+                    },
+                );
                 emb
             }
         };

@@ -1,7 +1,10 @@
 package de.kokikaitts.android
 
 import de.kokikaitts.android.ui.CustomMappingDto
+import de.kokikaitts.android.ui.EngineCatalog
 import de.kokikaitts.android.ui.MappingLanguages
+import de.kokikaitts.android.ui.MultiVoiceConfigDto
+import de.kokikaitts.android.ui.MultiVoiceSaveResultDto
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
@@ -50,5 +53,34 @@ class CustomMappingTest {
         assertTrue(MappingLanguages.ALL.none { it.code == "global" })
         assertEquals("Englisch", MappingLanguages.labelFor("en"))
         assertEquals("Deutsch", MappingLanguages.labelFor("de"))
+    }
+
+    @Test
+    fun engineCatalogHasNoAllOptionAndDefaultsToPocket() {
+        assertTrue(EngineCatalog.ALL.none { it.id == "ALL" })
+        assertEquals(EngineCatalog.POCKET_TTS, EngineCatalog.DEFAULT_ENGINE)
+        assertEquals("Kyutai Pocket TTS", EngineCatalog.labelFor("pocket_tts"))
+        assertEquals("Kokoro-82M", EngineCatalog.labelFor("kokoro"))
+    }
+
+    @Test
+    fun deserializesMultiVoiceConfigAndSaveResult() {
+        val raw = """
+            {
+              "enabled": {"pocket_tts": true, "kokoro": false},
+              "sequences": {"pk_en_charles": ["["], "pk_en_anna": ["]"]},
+              "orphans": ["pk_en_alba"]
+            }
+        """.trimIndent()
+        val cfg = json.decodeFromString<MultiVoiceConfigDto>(raw)
+        assertEquals(true, cfg.enabled["pocket_tts"])
+        assertEquals(listOf("["), cfg.sequences["pk_en_charles"])
+        assertEquals(listOf("pk_en_alba"), cfg.orphans)
+
+        val err = json.decodeFromString<MultiVoiceSaveResultDto>(
+            """{"ok":false,"error":"Konflikt"}""",
+        )
+        assertEquals(false, err.ok)
+        assertEquals("Konflikt", err.error)
     }
 }

@@ -13,6 +13,13 @@ static RUNTIME: OnceCell<TtsRuntime> = OnceCell::new();
 static LAST_INIT_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
 #[derive(Serialize)]
+struct MultiVoiceSaveResultJson {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
 struct SynthesisResultJson {
     ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -470,6 +477,99 @@ pub extern "system" fn Java_de_kokikaitts_android_KokikaiNative_nativeSetCustomM
         Err(e) => {
             log::error!("nativeSetCustomMappingsForLang failed: {e}");
             JNI_FALSE
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_de_kokikaitts_android_KokikaiNative_nativeGetMultiVoiceConfigJson(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let Some(rt) = RUNTIME.get() else {
+        return to_jstring(
+            &mut env,
+            "{\"enabled\":{},\"sequences\":{},\"orphans\":[]}",
+        );
+    };
+    let json = serde_json::to_string(&rt.multi_voice_config())
+        .unwrap_or_else(|_| "{\"enabled\":{},\"sequences\":{},\"orphans\":[]}".to_string());
+    to_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_de_kokikaitts_android_KokikaiNative_nativeSetMultiVoiceEnabled(
+    mut env: JNIEnv,
+    _class: JClass,
+    engine: JString,
+    enabled: jboolean,
+) -> jboolean {
+    let Some(rt) = RUNTIME.get() else {
+        return JNI_FALSE;
+    };
+    let eng = get_str(&mut env, &engine);
+    match rt.set_multi_voice_enabled(&eng, enabled == JNI_TRUE) {
+        Ok(()) => JNI_TRUE,
+        Err(e) => {
+            log::error!("nativeSetMultiVoiceEnabled('{eng}') failed: {e}");
+            JNI_FALSE
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_de_kokikaitts_android_KokikaiNative_nativeSetMultiVoiceSequences(
+    mut env: JNIEnv,
+    _class: JClass,
+    voice_id: JString,
+    sequences_json: JString,
+) -> jstring {
+    let Some(rt) = RUNTIME.get() else {
+        let err = MultiVoiceSaveResultJson {
+            ok: false,
+            error: Some("Runtime not initialized".to_string()),
+        };
+        return to_jstring(&mut env, &serde_json::to_string(&err).unwrap());
+    };
+    let vid = get_str(&mut env, &voice_id);
+    let payload = get_str(&mut env, &sequences_json);
+    let parsed: Vec<String> = match serde_json::from_str(&payload) {
+        Ok(v) => v,
+        Err(e) => {
+            let err = MultiVoiceSaveResultJson {
+                ok: false,
+                error: Some(format!("Ungültiges JSON: {e}")),
+            };
+            return to_jstring(&mut env, &serde_json::to_string(&err).unwrap());
+        }
+    };
+    let res = match rt.set_multi_voice_sequences_for_voice(&vid, parsed) {
+        Ok(()) => MultiVoiceSaveResultJson {
+            ok: true,
+            error: None,
+        },
+        Err(msg) => MultiVoiceSaveResultJson {
+            ok: false,
+            error: Some(msg),
+        },
+    };
+    let json = serde_json::to_string(&res).unwrap_or_else(|_| "{\"ok\":false}".to_string());
+    to_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_de_kokikaitts_android_KokikaiNative_nativeClearOrphanMultiVoiceSequences(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jint {
+    let Some(rt) = RUNTIME.get() else {
+        return 0;
+    };
+    match rt.clear_orphan_multi_voice_sequences() {
+        Ok(count) => count as jint,
+        Err(e) => {
+            log::error!("nativeClearOrphanMultiVoiceSequences failed: {e}");
+            0
         }
     }
 }

@@ -121,3 +121,36 @@ object MappingLanguages {
         }
     }
 }
+
+data class EngineOption(
+    val id: String,
+    val label: String,
+)
+
+object EngineCatalog {
+    const val POCKET_TTS = "pocket_tts"
+    const val KOKORO = "kokoro"
+    const val DEFAULT_ENGINE = POCKET_TTS
+
+    val ALL: List<EngineOption> = listOf(
+        EngineOption(POCKET_TTS, "Kyutai Pocket TTS"),
+        EngineOption(KOKORO, "Kokoro-82M"),
+    )
+
+    fun labelFor(engineId: String): String {
+        return ALL.firstOrNull { it.id == engineId }?.label ?: engineId
+    }
+}
+
+@Serializable
+data class MultiVoiceConfigDto(
+    val enabled: Map<String, Boolean> = emptyMap(),
+    val sequences: Map<String, List<String>> = emptyMap(),
+    val orphans: List<String> = emptyList(),
+)
+
+@Serializable
+data class MultiVoiceSaveResultDto(
+    val ok: Boolean = false,
+    val error: String? = null,
+)

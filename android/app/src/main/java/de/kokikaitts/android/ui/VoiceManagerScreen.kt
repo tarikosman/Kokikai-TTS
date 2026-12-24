@@ -195,17 +195,11 @@ fun VoiceManagerScreen(viewModel: VoiceViewModel) {
                 ) {
             item {
                 EngineSetupCard(
-                    precision = state.preferredPrecision,
                     preBufferSentences = state.preBufferSentences,
                     previewStats = state.previewStatsText,
                     customPreviewText = state.customPreviewText,
                     onSelectPreBuffer = viewModel::setPreBufferSentences,
                     onCustomPreviewChange = viewModel::updateCustomPreviewText,
-                    onOpenTtsSettings = {
-                        runCatching {
-                            context.startActivity(Intent("com.android.settings.TTS_SETTINGS"))
-                        }
-                    },
                     onOpenBatterySettings = {
                         runCatching {
                             val appSettingsIntent = Intent(
@@ -334,13 +328,11 @@ fun VoiceManagerScreen(viewModel: VoiceViewModel) {
 
 @Composable
 private fun EngineSetupCard(
-    precision: String,
     preBufferSentences: Int,
     previewStats: String?,
     customPreviewText: String,
     onSelectPreBuffer: (Int) -> Unit,
     onCustomPreviewChange: (String) -> Unit,
-    onOpenTtsSettings: () -> Unit,
     onOpenBatterySettings: () -> Unit,
 ) {
     Card(
@@ -354,29 +346,6 @@ private fun EngineSetupCard(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "System-Sprachengine aktivieren",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = "Qualität für neue Downloads: ${precision.uppercase()} • Rust + ONNX Runtime",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Spacer(modifier = Modifier.width(8.dp))
-                Button(onClick = onOpenTtsSettings) {
-                    Text("TTS-Einstellungen")
-                }
-            }
-
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
                     text = "Hörbuch-Puffer (Pre-Buffering für Moon+ Reader & E-Books)",
